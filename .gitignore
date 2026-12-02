@@ -7,3 +7,5 @@ vendor/**/*.o
 test-output/
 test_he*/
 test_hf*/
+src/build_*/
+src/test-output/

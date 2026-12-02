@@ -28,6 +28,241 @@
 
 inline DWORD timeGetTime() { return (DWORD)time(NULL) * 1000; }
 
+/*
+ * Long notes repeat the loop region over and over.  When that region
+ * still carries the attack glide, every wrap drops the pitch back to the
+ * bottom of the glide and the note grows a repeating "b" - a step of a
+ * couple of hundred cents.  Frame level mixing cannot hide that, because
+ * the step is in the pitch, not in the waveform.
+ *
+ * Set TN_STABLE_LOOP=0 at build time to restore the old loop bounds.
+ */
+#ifndef TN_STABLE_LOOP
+#define TN_STABLE_LOOP 1
+#endif
+
+#if TN_STABLE_LOOP
+/*
+ * Fallback for material without a usable pitch (screams, growls, fry):
+ * pick the sub-range of the loop region whose end best matches its own
+ * start in waveform and level, so the wrap is as close to seamless as
+ * the sample allows.  Longer ranges are preferred, all else equal.
+ */
+static int findMatchedLoopRegion(const double *x, int signalLen, int fs,
+                                 int startMs, int endMs, int *outStartMs,
+                                 int *outEndMs)
+{
+    if(x == NULL || signalLen <= 0 || fs <= 0) return 0;
+    int totalMs = (int)((double)signalLen * 1000.0 / (double)fs);
+    if(endMs > totalMs) endMs = totalMs;
+    int span = endMs - startMs;
+    if(span < 160) return 0;
+
+    int dec = 4, fs2 = fs / dec, n2 = signalLen / dec;
+    if(fs2 < 1000 || n2 < 1000) return 0;
+    double *y = (double *)malloc(sizeof(double) * (size_t)n2);
+    if(y == NULL) return 0;
+    for(int i = 0; i < n2; i++) y[i] = x[i * dec];
+
+    int win = 15 * fs2 / 1000;
+    int minLen = span * 6 / 10;
+    if(minLen < 120) minLen = 120;
+    double best = 1.0e30;
+    int bestS = -1, bestE = -1;
+    for(int len = minLen; len <= span - win / 4; len += 10)
+    {
+        for(int s = startMs; s + len <= endMs - win / 4; s += 5)
+        {
+            int e = s + len;
+            int a = s * fs2 / 1000 - win, b = e * fs2 / 1000 - win;
+            if(a < 0 || b < 0 || a + 2 * win > n2 || b + 2 * win > n2) continue;
+            double ma = 0, mb = 0;
+            for(int k = 0; k < 2 * win; k++) { ma += y[a + k]; mb += y[b + k]; }
+            ma /= 2 * win; mb /= 2 * win;
+            double va = 0, vb = 0, cab = 0;
+            for(int k = 0; k < 2 * win; k++)
+            {
+                double da = y[a + k] - ma, db = y[b + k] - mb;
+                va += da * da; vb += db * db; cab += da * db;
+            }
+            if(va < 1.0e-12 || vb < 1.0e-12) continue;
+            double corr = cab / sqrt(va * vb);
+            double score = (1.0 - corr)
+                + 0.5 * fabs(log(sqrt(vb / va))) - 0.3 * ((double)len / span);
+            if(score < best) { best = score; bestS = s; bestE = e; }
+        }
+    }
+    free(y);
+    if(bestS < 0) return 0;
+    *outStartMs = bestS;
+    *outEndMs = bestE;
+    return 1;
+}
+
+/*
+ * Find the longest stretch inside the loop region whose pitch stays
+ * steady.  Everything is measured on the source waveform itself, so the
+ * result does not depend on a .frq sidecar and stays correct when the
+ * resampler is built to ignore .frq files.
+ *
+ * Returns 1 and writes the region start (in milliseconds, on the same
+ * timeline as startMs) when a long enough steady stretch exists.
+ */
+static int findSteadyLoopStart(const double *x, int signalLen, int fs,
+                               int startMs, int endMs, int *outStartMs)
+{
+    if(x == NULL || signalLen <= 0 || fs <= 0) return 0;
+    if(startMs < 0) startMs = 0;
+    int totalMs = (int)((double)signalLen * 1000.0 / (double)fs);
+    if(endMs > totalMs) endMs = totalMs;
+    if(endMs - startMs < 240) return 0;
+
+    /* Voice loops live far below 1 kHz, so a half rate copy gives the
+     * same answer with a quarter of the work. */
+    int dec = 2;
+    int fs2 = fs / dec;
+    int n2 = signalLen / dec;
+    if(fs2 < 200 || n2 < 256) return 0;
+    double *y = (double *)malloc(sizeof(double) * (size_t)n2);
+    if(y == NULL) return 0;
+    for(int i = 0; i < n2; i++) y[i] = x[i * dec];
+
+    int hopMs = 10;
+    int winMs = 40;
+    int win = winMs * fs2 / 1000;
+    int minLag = fs2 / 1000;
+    int maxLag = fs2 / 70;
+    if(minLag < 2) minLag = 2;
+    if(maxLag > win / 2 - 1) maxLag = win / 2 - 1;
+    if(maxLag <= minLag) { free(y); return 0; }
+
+    int frames = (endMs - startMs) / hopMs;
+    if(frames < 16) { free(y); return 0; }
+
+    double *f0v = (double *)malloc(sizeof(double) * (size_t)frames);
+    double *perv = (double *)malloc(sizeof(double) * (size_t)frames);
+    double *lvlv = (double *)malloc(sizeof(double) * (size_t)frames);
+    double *scratch = (double *)malloc(sizeof(double) * (size_t)frames);
+    if(f0v == NULL || perv == NULL || lvlv == NULL || scratch == NULL)
+    {
+        free(y); free(f0v); free(perv); free(lvlv); free(scratch);
+        return 0;
+    }
+
+    for(int i = 0; i < frames; i++)
+    {
+        int center = (startMs + i * hopMs + hopMs / 2) * fs2 / 1000;
+        int a = center - win / 2;
+        if(a < 0) a = 0;
+        int b = a + win;
+        if(b > n2) b = n2;
+        int len = b - a;
+        if(len < win / 2)
+        {
+            f0v[i] = 0.0; perv[i] = 0.0; lvlv[i] = 0.0;
+            continue;
+        }
+        double mean = 0.0;
+        for(int k = a; k < b; k++) mean += y[k];
+        mean /= (double)len;
+        double energy = 0.0;
+        for(int k = a; k < b; k++)
+        {
+            double d = y[k] - mean;
+            energy += d * d;
+        }
+        lvlv[i] = sqrt(energy / (double)len);
+        if(energy < 1.0e-12)
+        {
+            f0v[i] = 0.0; perv[i] = 0.0;
+            continue;
+        }
+        double best = -1.0;
+        int bestLag = 0;
+        for(int lag = minLag; lag <= maxLag; lag++)
+        {
+            double acc = 0.0;
+            for(int k = a; k + lag < b; k++)
+                acc += (y[k] - mean) * (y[k + lag] - mean);
+            if(acc > best) { best = acc; bestLag = lag; }
+        }
+        perv[i] = best / energy;
+        f0v[i] = bestLag > 0 ? (double)fs2 / (double)bestLag : 0.0;
+    }
+
+    /* Median pitch and median level over the voiced frames. */
+    int voiced = 0;
+    for(int i = 0; i < frames; i++)
+        if(perv[i] > 0.45 && f0v[i] >= 70.0 && f0v[i] <= 1200.0)
+            scratch[voiced++] = f0v[i];
+    if(voiced < 8)
+    {
+        free(y); free(f0v); free(perv); free(lvlv); free(scratch);
+        return 0;
+    }
+    for(int i = 1; i < voiced; i++)
+    {
+        double key = scratch[i];
+        int j = i - 1;
+        while(j >= 0 && scratch[j] > key) { scratch[j + 1] = scratch[j]; j--; }
+        scratch[j + 1] = key;
+    }
+    double medF0 = scratch[voiced / 2];
+
+    voiced = 0;
+    for(int i = 0; i < frames; i++)
+        if(perv[i] > 0.45 && f0v[i] >= 70.0 && f0v[i] <= 1200.0)
+            scratch[voiced++] = lvlv[i];
+    for(int i = 1; i < voiced; i++)
+    {
+        double key = scratch[i];
+        int j = i - 1;
+        while(j >= 0 && scratch[j] > key) { scratch[j + 1] = scratch[j]; j--; }
+        scratch[j + 1] = key;
+    }
+    double medLevel = scratch[voiced / 2];
+
+    /* Longest run of frames that stay within a third of a semitone of the
+     * median pitch and are not far below the median level.  Two bad
+     * frames in a row are tolerated so a small wobble does not cut the
+     * run in half. */
+    int bestStart = -1;
+    int bestLen = 0;
+    int runStart = -1;
+    int runLen = 0;
+    int miss = 0;
+    for(int i = 0; i < frames; i++)
+    {
+        int ok = 0;
+        if(perv[i] > 0.45 && f0v[i] >= 70.0 && f0v[i] <= 1200.0 &&
+           lvlv[i] > medLevel * 0.4)
+        {
+            double cents = 1200.0 * log(f0v[i] / medF0) / log(2.0);
+            if(fabs(cents) <= 35.0) ok = 1;
+        }
+        if(ok)
+        {
+            if(runStart < 0) { runStart = i; runLen = 1; }
+            else runLen++;
+            miss = 0;
+            if(runLen > bestLen) { bestLen = runLen; bestStart = runStart; }
+        }
+        else if(runStart >= 0)
+        {
+            miss++;
+            if(miss > 2) { runStart = -1; runLen = 0; miss = 0; }
+        }
+    }
+
+    free(y); free(f0v); free(perv); free(lvlv); free(scratch);
+
+    /* A steady stretch shorter than this cannot carry a loop. */
+    if(bestStart < 0 || bestLen * hopMs < 120) return 0;
+    *outStartMs = startMs + bestStart * hopMs;
+    return 1;
+}
+#endif
+
 // 13�����̂���
 // 1 ���̓t�@�C���iOK�j
 // 2 �o�̓t�@�C���iOK�j
@@ -933,6 +1168,30 @@ static double loadSampleReferenceF0(const char *wavPath)
     return median;
 }
 
+/*
+ * Load the full .frq pitch curve and hand it to synthesis for per-frame
+ * reference lookup. Also computes the median used as the scalar fallback.
+ */
+static void loadSampleFrqCurve(const char *wavPath, int cropStartSamples,
+                               int fs, double framePeriodMs)
+{
+    char frqPath[4096];
+    FrqData frq;
+    double median = loadSampleReferenceF0(wavPath);
+    setSampleReferenceF0(median);
+    if(median <= 0.0) return;
+
+    if(!findFrqForWav(wavPath, frqPath, (int)sizeof(frqPath)) ||
+       !loadFrqFile(frqPath, &frq))
+    {
+        return;
+    }
+
+    setSampleFrqCurve(frq.frequency, frq.frameCount, frq.samplesPerFrame,
+        max(1, (int)(framePeriodMs * fs / 1000.0 + 0.5)), cropStartSamples);
+    freeFrqData(&frq);
+}
+
 static int getLoudnessNormalizationFlag(int argc, char **argv)
 {
 	int flag_P = 0;
@@ -1137,6 +1396,7 @@ int main(int argc, char *argv[])
 	offset = atoi(argv[6]);
 	edLengthMsec = atoi(argv[9]);
 	int stp = offset;
+	int offsetBeforeWavread = offset;
 
 	int fs, nbit;
 //	x = wavread(argv[1], &fs, &nbit, &signalLen);
@@ -1155,7 +1415,12 @@ int main(int argc, char *argv[])
 	 * when available; otherwise synthesis keeps the historical DEFAULT_F0
 	 * constant and rendering is unchanged.
 	 */
-	setSampleReferenceF0(loadSampleReferenceF0(argv[1]));
+#ifndef TN_IGNORE_FRQ
+	/* Define TN_IGNORE_FRQ at build time to skip all .frq reading and keep the
+	 * historical fixed DEFAULT_F0 reference (useful for A/B against frq builds). */
+	int cropStartSamples = max(0, (offsetBeforeWavread - 100) * fs / 1000);
+	loadSampleFrqCurve(argv[1], cropStartSamples, fs, FRAMEPERIOD);
+#endif
 
 	printf("File information\n");
 	printf("Sampling : %d Hz %d Bit\n", fs, nbit);
@@ -1255,6 +1520,37 @@ int main(int argc, char *argv[])
 	os = offset;
 	st = stLengthMsec + offset;
 	ed = inputLengthMsec - edLengthMsec;
+
+	/*
+	 * A long note repeats the loop region many times.  If that region
+	 * still holds the attack glide, every wrap drops the pitch back to
+	 * the bottom of the glide, and the note develops a repeating "b".
+	 * Loop the steady part of the sample instead, when there is one and
+	 * the note really loops.
+	 */
+#if TN_STABLE_LOOP
+	{
+		int headMs = st - os;
+		int loopMs = ed - st;
+		int steadyStart = -1, matchedStart = -1, matchedEnd = -1;
+		if(loopMs > 0 && lengthMsec > headMs + 2 * loopMs)
+		{
+			if(findSteadyLoopStart(x, signalLen, fs, st, ed, &steadyStart) &&
+			   steadyStart > st)
+			{
+				st = steadyStart;
+				setStableLoopEnabled(1);
+			}
+			else if(findMatchedLoopRegion(x, signalLen, fs, st, ed,
+				&matchedStart, &matchedEnd))
+			{
+				st = matchedStart;
+				ed = matchedEnd;
+				setStableLoopEnabled(1);
+			}
+		}
+	}
+#endif
 
 	int loopStartFrameHint = -1;
 	int loopEndFrameHint = -1;

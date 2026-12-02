@@ -17,6 +17,11 @@ extern char **__argv;
 #define W1_LOOP_CROSSFADE_FRAMES 8
 #endif
 
+/* Blend used when a note loops the steady part of a sample. */
+#ifndef TN_STABLE_LOOP_CROSSFADE_MS
+#define TN_STABLE_LOOP_CROSSFADE_MS 40
+#endif
+
 #ifndef W1_REVERSE_MICRO_RANGE_FRAMES
 #define W1_REVERSE_MICRO_RANGE_FRAMES 1
 #endif
@@ -38,6 +43,11 @@ static int g_harmonicSourceFs = 0;
 static int g_harmonicSourceBoundaryMs = 0;
 static int g_harmonicOutputBoundaryMs = 0;
 static double g_sampleReferenceF0 = 0.0;
+static double *g_frqCurve = NULL;
+static int g_frqCurveCount = 0;
+static int g_frqSamplesPerFrame = 0;
+static int g_frqFrameSamples = 0;
+static int g_frqCropStart = 0;
 
 /*
  * Reference pitch of the source sample. The melody-follow clock
@@ -71,9 +81,73 @@ void setSampleReferenceF0(double f0)
     g_sampleReferenceF0 = (f0 > 70.0 && f0 < 1300.0) ? f0 : 0.0;
 }
 
+/*
+ * Per-frame pitch curve from the .frq sidecar, aligned to the cropped
+ * source waveform. Values outside the plausible band are stored as 0 and
+ * treated as gaps during lookup.
+ */
+void setSampleFrqCurve(const double *freq, int count, int samplesPerFrame,
+                       int framePeriodSamples, int cropStartSamples)
+{
+    free(g_frqCurve);
+    g_frqCurve = NULL;
+    g_frqCurveCount = 0;
+    if(freq == NULL || count <= 0 || samplesPerFrame <= 0 ||
+       framePeriodSamples <= 0 || cropStartSamples < 0)
+        return;
+
+    g_frqCurve = (double *)malloc(sizeof(double) * (size_t)count);
+    if(g_frqCurve == NULL) return;
+    for(int i = 0; i < count; i++)
+    {
+        double v = freq[i];
+        g_frqCurve[i] = (v >= 80.0 && v <= 1200.0) ? v : 0.0;
+    }
+    g_frqCurveCount = count;
+    g_frqSamplesPerFrame = samplesPerFrame;
+    g_frqFrameSamples = framePeriodSamples;
+    g_frqCropStart = cropStartSamples;
+}
+
+/* Interpolated frq pitch at a synthesis source frame; 0 when unknown. */
+static double lookupFrqCurve(int sourceFrame)
+{
+    if(g_frqCurve == NULL || g_frqCurveCount <= 0 || sourceFrame < 0)
+        return 0.0;
+    double pos = ((double)g_frqCropStart +
+        (double)sourceFrame * (double)g_frqFrameSamples) /
+        (double)g_frqSamplesPerFrame;
+    int left = (int)floor(pos);
+    if(left < 0 || left + 1 >= g_frqCurveCount) return 0.0;
+    double fraction = pos - (double)left;
+    double v0 = g_frqCurve[left];
+    double v1 = g_frqCurve[left + 1];
+    if(v0 > 0.0 && v1 > 0.0)
+        return v0 + (v1 - v0) * fraction;
+    if(v0 > 0.0) return v0;
+    if(v1 > 0.0) return v1;
+    return 0.0;
+}
+
 void setHarmonicOutputBoundary(int boundaryMs)
 {
     g_harmonicOutputBoundaryMs = max(0, boundaryMs);
+}
+
+/*
+ * The loop region was moved to a steady part of the sample, so the wrap
+ * can be blended instead of showing a step.
+ */
+static int g_stableLoopEnabled = 0;
+
+void setStableLoopEnabled(int enabled)
+{
+    g_stableLoopEnabled = enabled ? 1 : 0;
+}
+
+int getStableLoopEnabled(void)
+{
+    return g_stableLoopEnabled;
 }
 
 static double getSynthesisF0(double fixedDefault_f0, double *f0,
@@ -94,8 +168,10 @@ static double getSynthesisF0(double fixedDefault_f0, double *f0,
          * the note pitch instead of being offset by the sample's distance
          * from DEFAULT_F0.
          */
-        double referenceF0 = g_sampleReferenceF0 > 1.0 ?
-            g_sampleReferenceF0 : fixedDefault_f0;
+        double referenceF0 = lookupFrqCurve(sourceFrame);
+        if(referenceF0 <= 0.0)
+            referenceF0 = g_sampleReferenceF0 > 1.0 ?
+                g_sampleReferenceF0 : fixedDefault_f0;
         return exp(log(max(1.0, referenceF0)) * (1.0 - strength) +
                    log(targetF0) * strength);
     }
@@ -4690,6 +4766,407 @@ static void applyHarmonicEmphasis(double *output, int xLen, int fs,
     free(spectrum);
 }
 
+/* ------------------------------------------------------------------ *
+ * Loop-seam waveform repair.
+ *
+ * At a loop rewind the residual overlap-add can cancel itself for a few
+ * milliseconds, leaving a short near-silent notch in the middle of an
+ * otherwise steady vowel (the "b" pop).  Frame-level patches (cf / ls /
+ * lf / rs / rf / sv / rv) cannot remove it: they choose which frame is
+ * played and how its gain is ramped, but the notch is a waveform-level
+ * cancellation and none of them rebuild the missing samples.
+ *
+ * This pass works on the finished waveform.  It only runs when the whole
+ * rendering is quasi-periodic (a clean sung vowel, not a noisy growl),
+ * and only touches narrow, symmetric notches whose immediate neighbours
+ * are already back at full level -- real attacks, fades and pauses in a
+ * sample never look like that.  The cancelled slice is replaced by an
+ * integer number of periods taken from the intact waveform just before
+ * it, so both ends rejoin in phase instead of being hard-spliced.
+ *
+ * Set W1_SEAM_REPAIR=0 at build time to restore the pre-fix behaviour.
+ * ------------------------------------------------------------------ */
+#ifndef W1_SEAM_REPAIR
+#define W1_SEAM_REPAIR 1
+#endif
+
+/* Build-time switch: dump seam diagnostics (loop hints, periodicity, notch
+ * candidates, strongest discontinuities) to %TEMP%/tn_seam_log.txt.  Off by
+ * default; only useful while calibrating the repair criteria. */
+#ifndef TN_SEAM_LOG
+#define TN_SEAM_LOG 0
+#endif
+
+#if TN_SEAM_LOG
+#include <stdio.h>
+static int g_seamDbgLoopStart = -1;
+static int g_seamDbgLoopEnd = -1;
+static int g_seamDbgReverse = 0;
+static int g_seamDbgTLen = 0;
+static double g_seamDbgFramePeriod = 5.0;
+#endif
+
+#if W1_SEAM_REPAIR
+
+/* Median of a small scratch array (contents are reordered). */
+static double seamSmallMedian(double *v, int n)
+{
+    if(n <= 0) return 0.0;
+    for(int i = 1; i < n; i++)
+    {
+        double key = v[i];
+        int j = i - 1;
+        while(j >= 0 && v[j] > key)
+        {
+            v[j + 1] = v[j];
+            j--;
+        }
+        v[j + 1] = key;
+    }
+    return v[n / 2];
+}
+
+static double seamFrameRms(const double *x, int start, int len)
+{
+    double sum = 0.0;
+    for(int i = 0; i < len; i++) sum += x[start + i] * x[start + i];
+    return sqrt(sum / (double)max(1, len));
+}
+
+/* Normalized autocorrelation peak in the 70..1000 Hz pitch range. */
+static double seamAutocorrelation(const double *x, int start, int len,
+                                  int fs, int *periodOut)
+{
+    if(periodOut != NULL) *periodOut = 0;
+    if(len < fs / 20) return 0.0;
+    int lo = max(20, (int)(fs / 1000.0));
+    int hi = min((int)(fs / 70.0), len / 2 - 1);
+    if(hi <= lo) return 0.0;
+
+    double mean = 0.0;
+    for(int i = 0; i < len; i++) mean += x[start + i];
+    mean /= (double)len;
+    double energy = 0.0;
+    for(int i = 0; i < len; i++)
+    {
+        double v = x[start + i] - mean;
+        energy += v * v;
+    }
+    if(energy < 1.0e-12) return 0.0;
+
+    int best = lo;
+    double bestValue = -1.0;
+    for(int lag = lo; lag <= hi; lag++)
+    {
+        double acc = 0.0;
+        for(int i = 0; i + lag < len; i++)
+            acc += (x[start + i] - mean) * (x[start + i + lag] - mean);
+        if(acc > bestValue)
+        {
+            bestValue = acc;
+            best = lag;
+        }
+    }
+    if(periodOut != NULL) *periodOut = best;
+    return bestValue / energy;
+}
+
+/* How periodic is the whole note? Noisy growls score low and are skipped. */
+static double seamGlobalPeriodicity(const double *x, int xLen, int fs)
+{
+    double peaks[5];
+    int count = 0;
+    int span = (int)(fs * 0.10);
+    for(int k = 0; k < 5; k++)
+    {
+        int center = (int)((0.2 + 0.15 * (double)k) * (double)xLen);
+        int start = max(0, center - span);
+        int len = min(span, xLen - start);
+        double p = seamAutocorrelation(x, start, len, fs, NULL);
+        if(p > 0.0 && count < 5) peaks[count++] = p;
+    }
+    return count > 0 ? seamSmallMedian(peaks, count) : 0.0;
+}
+
+#if TN_SEAM_LOG
+static void seamLogTopAdd(double *score, int *pos, int *count, int limit,
+                          double value, int at)
+{
+    if(*count < limit)
+    {
+        int k = *count;
+        while(k > 0 && score[k - 1] < value)
+        {
+            score[k] = score[k - 1];
+            pos[k] = pos[k - 1];
+            k--;
+        }
+        score[k] = value;
+        pos[k] = at;
+        (*count)++;
+        return;
+    }
+    if(value <= score[limit - 1]) return;
+    int k = limit - 1;
+    while(k > 0 && score[k - 1] < value)
+    {
+        score[k] = score[k - 1];
+        pos[k] = pos[k - 1];
+        k--;
+    }
+    score[k] = value;
+    pos[k] = at;
+}
+
+static FILE *seamLogOpen(void)
+{
+    static const char *candidates[] = {
+        "C:/Users/Public/tn_seam_log.txt",
+        "C:/tn_seam_log.txt",
+        NULL
+    };
+    for(int k = 0; candidates[k] != NULL; k++)
+    {
+        FILE *f = fopen(candidates[k], "a");
+        if(f != NULL) return f;
+    }
+    return NULL;
+}
+
+static void seamLogDump(const double *x, int xLen, int fs, const char *tag)
+{
+    FILE *f = seamLogOpen();
+    if(f == NULL) return;
+
+    fprintf(f, "==== %s ====\n", tag);
+    fprintf(f, "xLen=%d fs=%d dur=%.3fs loopStartHint=%d loopEndHint=%d "
+               "loopLenFrames=%d framePeriod=%.3f reverse=%d tLen=%d\n",
+            xLen, fs, (double)xLen / (double)fs,
+            g_seamDbgLoopStart, g_seamDbgLoopEnd,
+            (g_seamDbgLoopEnd > g_seamDbgLoopStart && g_seamDbgLoopStart >= 0) ?
+                g_seamDbgLoopEnd - g_seamDbgLoopStart : -1,
+            g_seamDbgFramePeriod, g_seamDbgReverse, g_seamDbgTLen);
+
+    int period = 0;
+    double wholePeak = seamAutocorrelation(x, 0, xLen, fs, &period);
+    fprintf(f, "globalPeriodicity=%.4f wholePeak=%.4f periodSamples=%d "
+               "periodHz=%.2f\n", seamGlobalPeriodicity(x, xLen, fs),
+            wholePeak, period,
+            period > 0 ? (double)fs / (double)period : 0.0);
+
+    /* Same envelope grid as the repair pass, so the numbers line up. */
+    int hop = max(1, (int)(fs * 0.005));
+    int bins = xLen / hop;
+    if(bins >= 20)
+    {
+        double *env = (double *)malloc(sizeof(double) * (size_t)bins);
+        double *ref = (double *)malloc(sizeof(double) * (size_t)bins);
+        double *all = (double *)malloc(sizeof(double) * (size_t)bins);
+        double *sc = (double *)malloc(sizeof(double) * 31);
+        if(env != NULL && ref != NULL && all != NULL && sc != NULL)
+        {
+            for(int i = 0; i < bins; i++) env[i] = seamFrameRms(x, i * hop, hop);
+            memcpy(all, env, sizeof(double) * (size_t)bins);
+            double gmed = seamSmallMedian(all, bins);
+            for(int i = 0; i < bins; i++)
+            {
+                int m = 0;
+                for(int j = max(0, i - 15); j < min(bins, i + 16); j++)
+                    sc[m++] = env[j];
+                ref[i] = seamSmallMedian(sc, m);
+            }
+            int notchCount = 0, fullCount = 0;
+            double loScore[6];
+            int loPos[6];
+            int loN = 0;
+            for(int i = 0; i < bins; i++)
+            {
+                double ratio = env[i] / (ref[i] > 1.0e-12 ? ref[i] : 1.0e-12);
+                seamLogTopAdd(loScore, loPos, &loN, 5, -ratio, i);
+                if(ratio >= 0.75) continue;
+                if(i < 3 || i >= bins - 4) continue;
+                if(env[i - 1] < ref[i] * 0.85 || env[i + 1] < ref[i] * 0.85 ||
+                   env[i - 2] < ref[i] * 0.72 || env[i + 2] < ref[i] * 0.72 ||
+                   ref[i] < gmed * 0.5) continue;
+                fullCount++;
+            }
+            fprintf(f, "envBins=%d hopSamples=%d globalMedianEnv=%.1f "
+                       "notchCandidates=%d\n", bins, hop, gmed, fullCount);
+            fprintf(f, "deepest env dips (t_ms ratio):");
+            for(int k = 0; k < loN; k++)
+                fprintf(f, " %.1f/%.3f", (double)loPos[k] * hop * 1000.0 / fs,
+                        -loScore[k]);
+            fprintf(f, "\n");
+            (void)notchCount;
+        }
+        free(sc); free(all); free(ref); free(env);
+    }
+
+    /* Strongest single-sample discontinuities vs. their neighbourhood. */
+    {
+        int stepHop = max(1, fs / 2000);       /* 0.5 ms grid */
+        int guard = max(8, fs / 500);          /* 2 ms */
+        int baseSpan = max(16, fs / 50);       /* 20 ms each side */
+        int total = xLen / stepHop;
+        double *dabs = (double *)malloc(sizeof(double) * (size_t)xLen);
+        double *tmp = (double *)malloc(sizeof(double) * (size_t)(2 * baseSpan + 8));
+        if(dabs != NULL && tmp != NULL)
+        {
+            dabs[0] = 0.0;
+            for(int i = 1; i < xLen; i++)
+            {
+                double d = x[i] - x[i - 1];
+                dabs[i] = d < 0.0 ? -d : d;
+            }
+            double topScore[12], topStep[12], topBase[12];
+            int topPos[12];
+            int topN = 0;
+            for(int b = 0; b < total; b++)
+            {
+                int i = b * stepHop;
+                int m = 0;
+                for(int k = max(0, i - baseSpan); k < min(xLen, i + baseSpan); k++)
+                {
+                    if(k >= i - guard && k <= i + guard) continue;
+                    tmp[m++] = dabs[k];
+                }
+                if(m < 8) continue;
+                double base = seamSmallMedian(tmp, m);
+                double peak = 0.0;
+                for(int k = i; k < min(xLen, i + stepHop); k++)
+                    if(dabs[k] > peak) peak = dabs[k];
+                double score = peak / (base + 1.0);
+                int k = topN;
+                if(topN < 12) topN++;
+                else if(score <= topScore[11]) continue;
+                else k = 11;
+                while(k > 0 && topScore[k - 1] < score)
+                {
+                    topScore[k] = topScore[k - 1];
+                    topStep[k] = topStep[k - 1];
+                    topBase[k] = topBase[k - 1];
+                    topPos[k] = topPos[k - 1];
+                    k--;
+                }
+                topScore[k] = score;
+                topStep[k] = peak;
+                topBase[k] = base;
+                topPos[k] = i;
+            }
+            fprintf(f, "discontinuities (t_ms score step base):");
+            for(int k = 0; k < topN; k++)
+                fprintf(f, " %.2f/%.1f/%.0f/%.0f",
+                        (double)topPos[k] * 1000.0 / fs, topScore[k],
+                        topStep[k], topBase[k]);
+            fprintf(f, "\n");
+        }
+        free(tmp); free(dabs);
+    }
+
+    fclose(f);
+}
+#endif
+
+static void repairLoopSeamWaveform(double *out, int xLen, int fs)
+{
+#if TN_SEAM_LOG
+    seamLogDump(out, xLen, fs, "pt101");
+#endif
+    if(xLen < fs / 2) return;
+    if(seamGlobalPeriodicity(out, xLen, fs) <= 0.60) return;
+
+    int hop = max(1, (int)(fs * 0.005));
+    int bins = xLen / hop;
+    if(bins < 20) return;
+
+    double *env = (double *)malloc(sizeof(double) * (size_t)bins);
+    double *ref = (double *)malloc(sizeof(double) * (size_t)bins);
+    double *scratch = (double *)malloc(sizeof(double) * 31);
+    double *all = (double *)malloc(sizeof(double) * (size_t)bins);
+    if(env == NULL || ref == NULL || scratch == NULL || all == NULL)
+    {
+        free(env); free(ref); free(scratch); free(all);
+        return;
+    }
+    for(int i = 0; i < bins; i++)
+        env[i] = seamFrameRms(out, i * hop, hop);
+    memcpy(all, env, sizeof(double) * (size_t)bins);
+    double globalMedian = seamSmallMedian(all, bins);
+    free(all);
+
+    for(int i = 0; i < bins; i++)
+    {
+        int m = 0;
+        for(int j = max(0, i - 15); j < min(bins, i + 16); j++)
+            scratch[m++] = env[j];
+        ref[i] = seamSmallMedian(scratch, m);
+    }
+
+    for(int i = 3; i < bins - 4; )
+    {
+        /* Isolated V: deep, narrow, both immediate neighbours back at full
+         * level, and the surrounding level itself is healthy. */
+        if(env[i] >= ref[i] * 0.75 ||
+           env[i - 1] < ref[i] * 0.85 ||
+           env[i + 1] < ref[i] * 0.85 ||
+           env[i - 2] < ref[i] * 0.72 ||
+           env[i + 2] < ref[i] * 0.72 ||
+           ref[i] < globalMedian * 0.5)
+        {
+            i++;
+            continue;
+        }
+
+        int a = i * hop;
+        int period = 0;
+        int span = (int)(fs * 0.10);
+        int start = max(0, a - span);
+        double peak = seamAutocorrelation(out, start, a - start, fs,
+            &period);
+        if(peak < 0.75 || period <= 0 || a - period < 0)
+        {
+            i++;
+            continue;
+        }
+
+        int j = i + 1;
+        while(j < bins - 3 && env[j] < ref[j] * 0.75) j++;
+        int b = min(xLen, j * hop);
+        int periods = max(1, (b - a + period - 1) / period);
+        int end = min(xLen, a + periods * period);
+        if(end <= a)
+        {
+            i = j + 1;
+            continue;
+        }
+
+        double *orig = (double *)malloc(sizeof(double) * (size_t)(end - a));
+        if(orig != NULL)
+        {
+            memcpy(orig, out + a, sizeof(double) * (size_t)(end - a));
+            /* Integer number of periods from the last intact period: both
+             * ends land on the same phase as the surrounding waveform. */
+            for(int q = 0; q < end - a; q++)
+                out[a + q] = out[a - period + (q % period)];
+            int fade = min((int)(fs * 0.001), (end - a) / 4);
+            for(int k = 0; k < fade; k++)
+            {
+                double t = (double)(k + 1) / (double)(fade + 1);
+                out[a + k] = orig[k] * (1.0 - t) + out[a + k] * t;
+                out[end - 1 - k] = orig[end - a - 1 - k] * (1.0 - t) +
+                    out[end - 1 - k] * t;
+            }
+            free(orig);
+        }
+        i = j + 1;
+    }
+
+    free(scratch);
+    free(ref);
+    free(env);
+}
+#endif
+
 static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
                     double **aperiodicity, int *ResidualSpecgramLength,
                     int *fixedResidualSpecgramIndex, double *volume,
@@ -4698,6 +5175,24 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
                     double *synthesisOut, int xLen)
 {
     int i, j;
+#if TN_SEAM_LOG
+    g_seamDbgLoopStart = loopStartFrameHint;
+    g_seamDbgLoopEnd = loopEndFrameHint;
+    g_seamDbgFramePeriod = framePeriod;
+    g_seamDbgTLen = tLen;
+    g_seamDbgReverse = getReverseLoopMode();
+    {
+        FILE *dbg = seamLogOpen();
+        if(dbg != NULL)
+        {
+            fprintf(dbg, "[impl] tLen=%d xLen=%d fs=%d loop=%d..%d "
+                         "framePeriod=%.3f reverse=%d fixedF0=%.2f\n",
+                    tLen, xLen, fs, loopStartFrameHint, loopEndFrameHint,
+                    framePeriod, g_seamDbgReverse, fixedDefault_f0);
+            fclose(dbg);
+        }
+    }
+#endif
     double currentTime = 0.0;
     double sourceClockTime = 0.0;
     int currentPosition = 0;
@@ -4737,6 +5232,25 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
     {
         crossfadeMs = max(0, crossfadeMs);
         crossfadeFrames = millisecondsToFrames(crossfadeMs, framePeriod);
+    }
+
+    /*
+     * A note that loops a steady part of the sample still wraps onto a
+     * different phase of the waveform.  Blend the turn so the step does
+     * not show.  An explicit cf flag always wins; without one this only
+     * applies to the steady loop, so ordinary notes keep their sound.
+     */
+    if(!hasCrossfadeFlag || crossfadeMs <= 0)
+    {
+#ifdef TN_STABLE_LOOP_CROSSFADE_ALWAYS
+        if(reverseLoopMode != 1)
+#else
+        if(getStableLoopEnabled() && reverseLoopMode != 1)
+#endif
+        {
+            crossfadeFrames = millisecondsToFrames(
+                TN_STABLE_LOOP_CROSSFADE_MS, framePeriod);
+        }
     }
 
     // Zero-valued offsets are a no-op. In particular, pingpong with ls0lf0
@@ -4781,6 +5295,9 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
             randomEndRangeMs, reverseLoopMode == 1, framePeriod, fs,
             synthesisOut, xLen))
         {
+#if W1_SEAM_REPAIR
+            repairLoopSeamWaveform(synthesisOut, xLen, fs);
+#endif
             return;
         }
     }
@@ -4805,6 +5322,9 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
             randomEndRangeMs, reverseLoopMode == 1,
             framePeriod, fs, synthesisOut, xLen))
         {
+#if W1_SEAM_REPAIR
+            repairLoopSeamWaveform(synthesisOut, xLen, fs);
+#endif
             return;
         }
     }
@@ -5214,6 +5734,9 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
 
     free(currentLoopGain);
     free(previousLoopGain);
+#if W1_SEAM_REPAIR
+    repairLoopSeamWaveform(synthesisOut, xLen, fs);
+#endif
 }
 
 void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,

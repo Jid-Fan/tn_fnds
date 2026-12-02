@@ -89,15 +89,6 @@ expressions:
     default_value: 0
     is_flag: true
     flag: ho
-  loudness_normalization:
-    name: 响度标准化
-    abbr: Norm
-    type: Numerical
-    min: 0
-    max: 100
-    default_value: 0
-    is_flag: true
-    flag: P
   loudness_compensation:
     name: 变调响度补偿
     abbr: Loud
