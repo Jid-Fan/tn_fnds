@@ -2705,11 +2705,104 @@ static int estimateHarmonicBoundaryMs(int fs, int fallbackOutputMs)
  * Returns 1 when the replacement was applied, 0 to let the caller fall
  * back to the legacy path.
  */
+/*
+ * Long-window autocorrelation pitch estimate on the rebuilt input.
+ * Noise-dominated screamo textures defeat Harvest (it locks onto a
+ * subharmonic) and the .frq sidecar can disagree with the sample itself,
+ * so the rebuild verifies the override against what the waveform actually
+ * repeats. Returns the median of the strongest peak per window, 0 if
+ * nothing periodic enough is found.
+ */
+static double estimateOutputPitchAutocorr(const double *x, int xLen, int fs,
+                                          int startSample)
+{
+    const int win = fs / 10;               /* ~100 ms */
+    const int hop = win / 2;
+    /*
+     * 70 ~ 600 Hz. The 600 Hz cap matters: the harmonic-rich screamo
+     * spectrum also self-correlates at 1.5x the true pitch (measured 735
+     * vs 490 on maiko), and with an 800 Hz ceiling that pseudo-peak wins.
+     */
+    int lagLo = fs / 600, lagHi = fs / 70;
+    if(lagHi >= win) lagHi = win - 2;
+    if(lagHi - lagLo < 4 || startSample + win > xLen || win <= 0)
+        return 0.0;
+
+    double values[64];
+    int count = 0;
+    for(int pos = startSample;
+        pos + win <= xLen && count < 64; pos += hop)
+    {
+        double energy = 0.0;
+        for(int i = 0; i < win; i++) energy += x[pos + i] * x[pos + i];
+        if(sqrt(energy / (double)win) < 1.0e-6)
+            continue;
+        /*
+         * Full autocorrelation over the lag range, then subharmonic
+         * summation. Plain argmax picks harmonic-alignment peaks: on the
+         * maiko sample the strongest correlation peak sits at ~735 Hz
+         * (1.5x the true 490 Hz pitch, where the 980/1470 harmonics both
+         * complete integer cycles), so the raw peak track swings between
+         * octaves and fifths. Summing ac at m*T for m=2..5 ranks the true
+         * period highest because every multiple lands on a peak.
+         */
+        int range = lagHi - lagLo + 1;
+        double *ac = (double *)malloc(sizeof(double) * (size_t)range);
+        if(ac == NULL) continue;
+        for(int lag = lagLo; lag <= lagHi; lag++)
+        {
+            double sum = 0.0;
+            const double *a = x + pos;
+            const double *b = x + pos + lag;
+            for(int i = 0; i < win; i++)
+                sum += a[i] * b[i];
+            ac[lag - lagLo] = sum;
+        }
+        double bestScore = 0.0;
+        double bestLag = 0.0;
+        for(int lag = lagLo; lag <= lagHi; lag++)
+        {
+            double score = ac[lag - lagLo];
+            for(int m = 2; m <= 5; m++)
+            {
+                int ml = lag * m;
+                if(ml > lagHi) break;
+                score += ac[ml - lagLo];
+            }
+            if(score > bestScore)
+            {
+                bestScore = score;
+                bestLag = (double)lag;
+            }
+        }
+        free(ac);
+        if(bestLag > 0.5)
+            values[count++] = (double)fs / bestLag;
+    }
+    if(count <= 0)
+        return 0.0;
+    /* Small insertion sort for a robust median. */
+    for(int i = 1; i < count; i++)
+    {
+        double v = values[i];
+        int j = i - 1;
+        while(j >= 0 && values[j] > v)
+        {
+            values[j + 1] = values[j];
+            j--;
+        }
+        values[j + 1] = v;
+    }
+    return values[count / 2];
+}
+
 static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
                                       const double *f0, int tLen,
                                       double framePeriod,
                                       double fallbackFrequency,
-                                      int strength)
+                                      int strength,
+                                      double outputF0Override,
+                                      const double *outputF0Curve)
 {
     (void)f0;
     (void)tLen;
@@ -2812,16 +2905,74 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
             worldPositions, worldF0);
     }
 
+    /*
+     * Pitch authority. Harvest routinely locks onto a subharmonic on
+     * noise-dominated screamo textures (measured: 137.8 Hz tracked where
+     * pyin/autocorrelation both say ~490 Hz), and a wrong pulse rate
+     * makes the rebuilt voice fight the recording. The resampler already
+     * knows the pitch the listener hears, so it overrides the track:
+     * melody-follow notes pass a per-frame curve, texture-only notes
+     * (W-1 / mf0) keep the sample's own pitch from the .frq reference.
+     * Frames without an override keep the Harvest track.
+     */
     {
-        int voicedFrames = 0;
+        int overrideFrames = 0;
+        double overrideSum = 0.0;
         for(int i = 0; i < worldFrames; i++)
-            if(worldF0[i] > 0.0) voicedFrames++;
-        /*
-         * Without a usable harmonic line the rebuild would invent pitch;
-         * hand the note to the legacy path instead.
-         */
-        if(voicedFrames < worldFrames / 8)
-            goto cleanup;
+        {
+            double pitch = 0.0;
+            if(outputF0Curve != NULL && outputF0Curve[i] > 1.0)
+                pitch = outputF0Curve[i];
+            else if(outputF0Override > 1.0)
+                pitch = outputF0Override;
+            if(pitch > 1.0)
+            {
+                worldF0[i] = pitch;
+                overrideFrames++;
+                overrideSum += log(pitch);
+            }
+        }
+        if(overrideFrames > 0)
+        {
+            /*
+             * Trust but verify: the override comes from the .frq sidecar
+             * or the melody clock, but noise-dominated samples routinely
+             * have a .frq that disagrees with the recording itself (measured
+             * on maiko: frq ~413 Hz, waveform ~490 Hz). When the measured
+             * repetition rate drifts more than a quarter tone from the
+             * override, the waveform wins - mixing a rebuilt voice at a
+             * different pitch than the recording makes the note detune
+             * against itself.
+             */
+            double overridePitch = exp(overrideSum /
+                (double)overrideFrames);
+            int probeStart = min(xLen - 1,
+                max(0, protectedSamples + transitionSamples));
+            double measuredPitch = estimateOutputPitchAutocorr(source,
+                xLen, fs, probeStart);
+            if(measuredPitch > 70.0 && overridePitch > 70.0)
+            {
+                double cents = 1200.0 * log(measuredPitch /
+                    overridePitch) / log(2.0);
+                if(fabs(cents) > 50.0)
+                {
+                    for(int i = 0; i < worldFrames; i++)
+                        worldF0[i] = measuredPitch;
+                }
+            }
+        }
+        else
+        {
+            int voicedFrames = 0;
+            for(int i = 0; i < worldFrames; i++)
+                if(worldF0[i] > 0.0) voicedFrames++;
+            /*
+             * Without a usable harmonic line the rebuild would invent
+             * pitch; hand the note to the legacy path instead.
+             */
+            if(voicedFrames < worldFrames / 8)
+                goto cleanup;
+        }
     }
 
     {
@@ -2860,12 +3011,24 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
             tension2d[i] = tension + (size_t)i * binCount;
             for(int k = 0; k < binCount; k++)
                 tension2d[i][k] = 1.0;
-            /*
-             * hs quality: zero aperiodic gain yields the pure harmonic
-             * voice; the crossfade below handles partial strengths.
-             */
-            breathiness[i] = 0.0;
-            voicing[i] = 1.0;
+            if(worldF0[i] > 1.0)
+            {
+                /*
+                 * Voiced frame: pure harmonic voice. breathiness=0 removes
+                 * the noise response entirely.
+                 */
+                breathiness[i] = 0.0;
+                voicing[i] = 1.0;
+            }
+            else
+            {
+                /*
+                 * Unvoiced frame (f0 gap): keep the recorded noise, the
+                 * periodic response stays silent anyway at f0=0.
+                 */
+                breathiness[i] = 1.0;
+                voicing[i] = 1.0;
+            }
         }
 
         CheapTrick(source, xLen, fs, worldPositions, worldF0, worldFrames,
@@ -2875,6 +3038,27 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
         d4cOption.threshold = 0;
         D4C(source, xLen, fs, worldPositions, worldF0, worldFrames,
             fftSize, &d4cOption, aperiodicity2d);
+
+        /*
+         * hs strength scales the D4C aperiodicity. Synthesis withholds
+         * (1 - ap) of every bin from the periodic response, so on screamo
+         * samples (measured ap mean ~0.85) the default D4C output leaves
+         * only ~15% of the spectrum as harmonic content and ~52% of frames
+         * get their periodic response zeroed outright by the bin-0 guard.
+         * Scaling ap down returns that withheld energy to the harmonic
+         * voice; the remaining ap keeps a trace of air so the result does
+         * not sound like a bare pulse train.
+         */
+        {
+            double apScale = 1.0 - 0.7 * (double)strength / 100.0;
+            for(int i = 0; i < worldFrames; i++)
+            {
+                if(worldF0[i] <= 1.0) continue;
+                double *frameAp = aperiodicity2d[i];
+                for(int k = 0; k < binCount; k++)
+                    frameAp[k] *= apScale;
+            }
+        }
 
         Synthesis(worldF0, worldFrames,
             (const double * const *)spectrogram2d,
@@ -2982,7 +3166,9 @@ static void applyHarmonicCleaning(double *output, int xLen, int fs,
                                   const double *f0, int tLen,
                                   double framePeriod,
                                   double fallbackFrequency,
-                                  int strength)
+                                  int strength,
+                                  double outputF0Override,
+                                  const double *outputF0Curve)
 {
     if(output == NULL || xLen <= 0 || fs <= 0 || strength <= 0)
         return;
@@ -2992,7 +3178,8 @@ static void applyHarmonicCleaning(double *output, int xLen, int fs,
      * excitation/LPC path only when it cannot build its envelope track.
      */
     if(applyHarmonicCleaningWorld(output, xLen, fs, f0, tLen,
-        framePeriod, fallbackFrequency, strength))
+        framePeriod, fallbackFrequency, strength, outputF0Override,
+        outputF0Curve))
         return;
 
     double *source = (double *)malloc(sizeof(double) * (size_t)xLen);
@@ -5782,11 +5969,19 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
                 pitchScale, shifted);
             if(pitchSucceeded)
             {
+                /*
+                 * After the continuous shift the note carries one fixed
+                 * pitch: the sample reference moved by the same ratio.
+                 */
+                double hqReferenceF0 = g_sampleReferenceF0 > 1.0 ?
+                    g_sampleReferenceF0 : fixedDefault_f0;
+                double hqOutputF0 = hqReferenceF0 * pitchScale;
                 if(loudnessCompensation > 0)
                     applyLoudnessCompensation(shifted, base, xLen, fs,
                         loudnessCompensation);
                 applyHarmonicCleaning(shifted, xLen, fs, f0, tLen,
-                    framePeriod, harmonicFallback, harmonicCleaning);
+                    framePeriod, harmonicFallback, harmonicCleaning,
+                    hqOutputF0, NULL);
                 for(int i = 0; i < xLen; i++)
                     synthesisOut[i] = shifted[i];
                 free(base);
@@ -5826,8 +6021,41 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
                 xLen);
             applyLoudnessCompensation(synthesisOut, reference, xLen, fs,
                 loudnessCompensation);
+            /*
+             * The grain clock already encodes the final per-frame pitch;
+             * hand the same curve to the rebuild so its pulse rate matches
+             * what the listener hears.
+             */
+            double *melodyOutputF0 = NULL;
+            if(g_melodyF0 != NULL && g_melodyF0Length > 0 &&
+               g_melodyFollow > 0)
+            {
+                int melodyFrames = (int)((double)xLen * 1000.0 /
+                    (double)fs / 5.0) + 1;
+                melodyOutputF0 = (double *)malloc(
+                    sizeof(double) * (size_t)max(1, melodyFrames));
+                if(melodyOutputF0 != NULL)
+                {
+                    double strength = (double)g_melodyFollow / 100.0;
+                    for(int i = 0; i < melodyFrames; i++)
+                    {
+                        int mi = min(i, g_melodyF0Length - 1);
+                        double targetF0 = g_melodyF0[mi];
+                        double referenceF0 = lookupFrqCurve(mi);
+                        if(referenceF0 <= 0.0)
+                            referenceF0 = g_sampleReferenceF0 > 1.0 ?
+                                g_sampleReferenceF0 : fixedDefault_f0;
+                        melodyOutputF0[i] =
+                            exp(log(max(1.0, referenceF0)) *
+                                (1.0 - strength) +
+                                log(max(1.0, targetF0)) * strength);
+                    }
+                }
+            }
             applyHarmonicCleaning(synthesisOut, xLen, fs, f0, tLen,
-                framePeriod, harmonicFallback, harmonicCleaning);
+                framePeriod, harmonicFallback, harmonicCleaning,
+                0.0, melodyOutputF0);
+            free(melodyOutputF0);
             free(reference);
             return;
         }
@@ -5837,6 +6065,36 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
         ResidualSpecgramLength, fixedResidualSpecgramIndex, volume,
         loopStartFrameHint, loopEndFrameHint, fftl, framePeriod, fs,
         synthesisOut, xLen);
+    /*
+     * Output-side pitch curve for the rebuild. On the default path the
+     * grain clock uses getSynthesisF0: voiced frames carry the shifted
+     * melody (test.cpp already scaled f0 to the target note), W-1 notes
+     * keep the sample's own pitch, so the .frq reference is the ground
+     * truth there.
+     */
+    double *defaultOutputF0 = NULL;
+    if(harmonicCleaning > 0)
+    {
+        int cleanFrames = (int)((double)xLen * 1000.0 /
+            (double)fs / 5.0) + 1;
+        defaultOutputF0 = (double *)malloc(
+            sizeof(double) * (size_t)max(1, cleanFrames));
+        if(defaultOutputF0 != NULL)
+        {
+            for(int i = 0; i < cleanFrames; i++)
+            {
+                int fi = min(i, tLen - 1);
+                if(fi >= 0 && f0[fi] > 0.0)
+                    defaultOutputF0[i] = f0[fi];
+                else if(g_sampleReferenceF0 > 1.0)
+                    defaultOutputF0[i] = g_sampleReferenceF0;
+                else
+                    defaultOutputF0[i] = 0.0;
+            }
+        }
+    }
     applyHarmonicCleaning(synthesisOut, xLen, fs, f0, tLen,
-        framePeriod, harmonicFallback, harmonicCleaning);
+        framePeriod, harmonicFallback, harmonicCleaning,
+        0.0, defaultOutputF0);
+    free(defaultOutputF0);
 }
