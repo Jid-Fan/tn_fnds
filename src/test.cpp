@@ -1028,35 +1028,6 @@ void f0FixG(double *f0, int tLen2, double gRatio)
 	}
 }
 
-//f0��Ƀm�C�Y��������
-void f0Noise(double *f0, int tLen, double f0Rand)
-{
-	int i, j;
-	int Pit = 1;//(int)(5 / FRAMEPERIOD + 0.5);//�s�b�`�ύX�Ԋu�̃t���[���� 50ms
-	double sRand, eRand;
-	double NowRand;
-
-	eRand = 0;
-	i = 0;
-	while(i <= tLen-1)
-	{
-		sRand = eRand;
-	//	eRand = (double)rand()/(RAND_MAX+1) * f0Rand * 2  - f0Rand;
-	//	eRand = (double)rand()/(RAND_MAX+1) * -f0Rand;
-		eRand = (double)(int)(rand()/(RAND_MAX/3)-1) * f0Rand;
-		for(j = 0;(j < Pit) && (i+j <= tLen-1); j++)
-		{
-			if(f0[i+j] != 0.0)
-			{
-				NowRand = (eRand - sRand) / Pit * j + sRand;
-				f0[i+j] *= pow(2, NowRand);
-			}
-		}
-		i += j;
-	}
-}
-//���g�����s�b�`�ɕϊ�
-
 double FrqToPit(double Frq)
 {
 	return log(Frq / 220) * 1.44269504088896 * 1200 + 5700;
@@ -1339,15 +1310,15 @@ int main(int argc, char *argv[])
 	}
 	gRatio = pow(10, -flag_g / 200);
 
-	double flag_W = 0.0;//W�t���O�i���g�������ݒ�jF<0������  F=0����  50>=F<=1000 �w��̎��g���ɐݒ� 
-	double f0Rand = 0;
+	double flag_W = 0.0; // W flag: -1 no analysis, 0 live DIO, 50-1000 fixed Hz (legacy 1-49 aliases W0)
 	int hasFlag_W = 0;
 	if(argc > 5 && (cp = strchr(argv[5],'W')) != 0)
 	{
 		hasFlag_W = 1;
 		sscanf(cp+1, "%lf", &flag_W);
 		if (flag_W > 1000) flag_W = 1000;
-		if ((flag_W < 50) && (flag_W > 0)){f0Rand = flag_W / 50; flag_W = 0;}
+		/* Legacy W1-W49: random f0 jitter was removed; keep old live-DIO behavior. */
+		if (flag_W > 0 && flag_W < 50) flag_W = 0;
 		if (flag_W < 0) flag_W = -1;
 	}
 	if(!hasFlag_W) flag_W = -1;
@@ -1613,11 +1584,6 @@ int main(int argc, char *argv[])
 //	createFinalPitch(fixedF0, tLen2, pitchBend, bLen, signalLen2, offset, fs, tempo);
 
 	//W�t���O�̃s�b�`�m�C�Y�@�@�f�X�{�C�X����ژ_�񂾂����܂������Ȃ�
-//	if(f0Rand != 0.0)
-//	{
-//		f0Noise(fixedF0, tLen2, f0Rand);
-
-//	}
 	//A�t���O�K�p
 	autoVolume(fixedF0, tLen2, fs, fixedVolume, flag_A);
 

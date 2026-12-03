@@ -235,7 +235,7 @@ static int getHighQualityPitchMode()
 {
     int mode = 0;
     if(getLoopOffset('h', 'q', &mode))
-        return max(0, min(2, mode));
+        return max(0, min(1, mode));
     return 0;
 }
 
@@ -268,30 +268,6 @@ static int getHarmonicCleaningStrength()
     int strength = 0;
     if(getLoopOffset('h', 's', &strength))
         return max(0, min(100, strength));
-    return 0;
-}
-
-static int getHarmonicEmphasisStrength()
-{
-    int strength = 0;
-    if(getLoopOffset('h', 'e', &strength))
-        return max(0, min(100, strength));
-    return 0;
-}
-
-static int getHarmonicForceStrength()
-{
-    int strength = 0;
-    if(getLoopOffset('h', 'f', &strength))
-        return max(0, min(100, strength));
-    return 0;
-}
-
-static int getHarmonicBoundaryOffsetMs()
-{
-    int offsetMs = 0;
-    if(getLoopOffset('h', 'o', &offsetMs))
-        return max(-3600000, min(3600000, offsetMs));
     return 0;
 }
 
@@ -2728,7 +2704,6 @@ static void applyHarmonicCleaning(double *output, int xLen, int fs,
      */
     int boundaryMs = estimateHarmonicBoundaryMs(fs,
         max(0, g_harmonicOutputBoundaryMs));
-    boundaryMs += getHarmonicBoundaryOffsetMs();
     boundaryMs = max(0, min(
         (int)((double)xLen * 1000.0 / (double)fs + 0.5),
         boundaryMs));
@@ -4487,291 +4462,12 @@ static void applyLoudnessCompensation(double *target,
     free(referencePrefix);
 }
 
-/*
- * Emphasise energy that is already present near the requested harmonic
- * positions. This is deliberately an STFT gain mask rather than oscillator
- * synthesis: the complex spectrum keeps its original phase, and empty
- * harmonic locations remain empty.
- */
-static void applyHarmonicEmphasis(double *output, int xLen, int fs,
-                                  const double *f0, int tLen,
-                                  double framePeriod,
-                                  double fallbackFrequency, int strength,
-                                  int forceStrength)
-{
-    if(output == NULL || xLen <= 0 || fs <= 0 ||
-       (strength <= 0 && forceStrength <= 0))
-        return;
-
-    int fftl = 2048;
-    while(fftl > xLen && fftl > 256) fftl /= 2;
-    if(fftl < 256) return;
-    int hop = fftl / 2;
-
-    double *frame = (double *)calloc((size_t)fftl, sizeof(double));
-    double *processed = (double *)calloc((size_t)xLen, sizeof(double));
-    double *weight = (double *)calloc((size_t)xLen, sizeof(double));
-    fft_complex *spectrum = (fft_complex *)calloc(
-        (size_t)fftl, sizeof(fft_complex));
-    if(frame == NULL || processed == NULL || weight == NULL ||
-       spectrum == NULL)
-    {
-        free(frame);
-        free(processed);
-        free(weight);
-        free(spectrum);
-        return;
-    }
-
-    fft_plan forward = fft_plan_dft_r2c_1d(fftl, frame, spectrum,
-        FFT_ESTIMATE);
-    fft_plan inverse = fft_plan_dft_c2r_1d(fftl, spectrum, frame,
-        FFT_ESTIMATE);
-
-    const double pi = 3.14159265358979323846;
-    double strengthRatio = (double)max(0, min(100, strength)) / 100.0;
-    double forceRatio = (double)max(0, min(100, forceStrength)) / 100.0;
-    /*
-     * he now searches for a real local peak around each target partial.  The
-     * search tolerates the unstable pitch of an extreme vocal, while the
-     * confidence test prevents a random noise bin from being treated as a
-     * useful harmonic.
-     */
-    double amount = 0.78 * strengthRatio;
-    int harmonicLimit = 24;
-    double binFrequency = (double)fs / (double)fftl;
-    double bandwidth = max(42.0, 0.055 * (double)fs /
-        (double)fftl);
-    double forcePhase = 0.0;
-
-    for(int start = 0; start < xLen; start += hop)
-    {
-        for(int j = 0; j < fftl; j++)
-        {
-            int sample = start + j;
-            double value = sample < xLen ? output[sample] : 0.0;
-            double window = 0.5 - 0.5 * cos(
-                2.0 * pi * ((double)j + 0.5) / (double)fftl);
-            frame[j] = value * window;
-        }
-
-        fft_execute(forward);
-        int centre = min(xLen - 1, start + fftl / 2);
-        double frequency = getHarmonicFrequencyAt(f0, tLen, centre,
-            xLen, fs, framePeriod, fallbackFrequency);
-        frequency = max(45.0, min(2200.0, frequency));
-
-        double *magnitude = (double *)calloc(
-            (size_t)fftl / 2 + 1, sizeof(double));
-        if(magnitude == NULL)
-            break;
-        for(int k = 0; k <= fftl / 2; k++)
-            magnitude[k] = sqrt(spectrum[k][0] * spectrum[k][0] +
-                spectrum[k][1] * spectrum[k][1]);
-
-        for(int h = 1; h <= harmonicLimit; h++)
-        {
-            double targetFrequency = frequency * (double)h;
-            if(targetFrequency >= (double)fs * 0.48)
-                break;
-
-            int targetBin = (int)(targetFrequency / binFrequency + 0.5);
-            int searchRadius = max(2, (int)(
-                max(42.0, min(0.075 * targetFrequency,
-                    0.30 * frequency)) / binFrequency + 0.5));
-            int searchBegin = max(1, targetBin - searchRadius);
-            int searchEnd = min(fftl / 2 - 1, targetBin + searchRadius);
-            int peakBin = targetBin;
-            double peakMagnitude = targetBin <= fftl / 2
-                ? magnitude[targetBin] : 0.0;
-            double bandSum = 0.0;
-            int bandCount = 0;
-            for(int k = searchBegin; k <= searchEnd; k++)
-            {
-                if(magnitude[k] > peakMagnitude)
-                {
-                    peakMagnitude = magnitude[k];
-                    peakBin = k;
-                }
-                bandSum += magnitude[k];
-                bandCount++;
-            }
-
-            double bandMean = bandCount > 0 ? bandSum /
-                (double)bandCount : peakMagnitude;
-            double peakRatio = peakMagnitude /
-                max(1.0e-12, bandMean);
-            double confidence = max(0.0, min(1.0,
-                (peakRatio - 1.12) / 0.90));
-            double peakFrequency = (double)peakBin * binFrequency;
-
-            /*
-             * Boost the actual nearby peak, retaining its original complex
-             * phase. This is the part that remains strictly "no added
-             * harmonics".
-             */
-            if(strengthRatio > 0.0 && confidence > 0.0)
-            {
-                for(int k = max(0, peakBin - (int)(
-                    bandwidth / binFrequency + 0.5));
-                    k <= min(fftl / 2, peakBin + (int)(
-                        bandwidth / binFrequency + 0.5)); k++)
-                {
-                    double distance = (double)k * binFrequency -
-                        peakFrequency;
-                    double mask = exp(-0.5 * distance * distance /
-                        (bandwidth * bandwidth));
-                    double gain = 1.0 + amount * confidence * mask;
-                    spectrum[k][0] *= gain;
-                    spectrum[k][1] *= gain;
-                }
-            }
-
-            /*
-             * hf is deliberately separate from he. If the search band has
-             * no convincing peak, add a small random-phase component at the
-             * requested position. The local spectrum supplies its level, so
-             * this is a shaped experiment rather than a full-scale sine comb.
-             */
-            if(forceRatio > 0.0 && confidence < 0.55)
-            {
-                int envelopeRadius = max(3, (int)(
-                    120.0 / binFrequency + 0.5));
-                int envelopeBegin = max(1, targetBin - envelopeRadius);
-                int envelopeEnd = min(fftl / 2 - 1,
-                    targetBin + envelopeRadius);
-                double envelopeSum = 0.0;
-                int envelopeCount = 0;
-                for(int k = envelopeBegin; k <= envelopeEnd; k++)
-                {
-                    envelopeSum += magnitude[k];
-                    envelopeCount++;
-                }
-                double envelope = envelopeCount > 0 ? envelopeSum /
-                    (double)envelopeCount : bandMean;
-                /*
-                 * Keep one deterministic phase offset per harmonic.  The
-                 * common forcePhase advances from frame to frame, so the
-                 * added layer remains a continuous pitched waveform instead
-                 * of turning into independent noisy bursts.
-                 */
-                double phaseSeed = 2.0 * pi *
-                    fmod((double)h * 0.61803398875, 1.0);
-                double missingness = 1.0 - confidence / 0.55;
-                double forcedMagnitude = envelope * 0.60 *
-                    forceRatio * max(0.0, min(1.0, missingness));
-                double forceBandwidth = max(30.0, bandwidth * 0.75);
-                int forceRadius = max(1, (int)(
-                    forceBandwidth / binFrequency + 0.5));
-                for(int k = max(1, targetBin - forceRadius);
-                    k <= min(fftl / 2 - 1, targetBin + forceRadius); k++)
-                {
-                    double distance = (double)k * binFrequency -
-                        targetFrequency;
-                    double mask = exp(-0.5 * distance * distance /
-                        (forceBandwidth * forceBandwidth));
-                    double phase = phaseSeed + (double)h * forcePhase;
-                    spectrum[k][0] += forcedMagnitude * mask *
-                        cos(phase);
-                    spectrum[k][1] += forcedMagnitude * mask *
-                        sin(phase);
-                }
-            }
-        }
-        free(magnitude);
-
-        fft_execute(inverse);
-        for(int j = 0; j < fftl; j++)
-        {
-            int sample = start + j;
-            if(sample < 0 || sample >= xLen) continue;
-            double window = 0.5 - 0.5 * cos(
-                2.0 * pi * ((double)j + 0.5) / (double)fftl);
-            processed[sample] += frame[j] / (double)fftl * window;
-            weight[sample] += window * window;
-        }
-        forcePhase += 2.0 * pi * frequency * (double)hop /
-            (double)fs;
-        forcePhase -= floor(forcePhase / (2.0 * pi)) * 2.0 * pi;
-    }
-
-    double sourceEnergy = 0.0;
-    double processedEnergy = 0.0;
-    double sourcePeak = 0.0;
-    double processedPeak = 0.0;
-    for(int i = 0; i < xLen; i++)
-    {
-        if(weight[i] <= 1.0e-8)
-            continue;
-        double sourceValue = output[i];
-        double processedValue = processed[i] / weight[i];
-        sourceEnergy += sourceValue * sourceValue;
-        processedEnergy += processedValue * processedValue;
-        sourcePeak = max(sourcePeak, fabs(sourceValue));
-        processedPeak = max(processedPeak, fabs(processedValue));
-        processed[i] = processedValue;
-    }
-
-    /*
-     * The resampler performs a final peak normalization after synthesis.
-     * Match the input RMS first so a few emphasized peaks cannot make the
-     * whole note quieter there.
-     */
-    if(sourceEnergy > 1.0e-12 && processedEnergy > 1.0e-12)
-    {
-        double rmsCorrection = sqrt(sourceEnergy / processedEnergy);
-        rmsCorrection = max(0.85, min(1.15, rmsCorrection));
-        for(int i = 0; i < xLen; i++)
-            if(weight[i] > 1.0e-8)
-                processed[i] *= rmsCorrection;
-        processedPeak *= rmsCorrection;
-    }
-
-    /*
-     * Keep the new emphasis from creating a large crest-factor jump. This is
-     * a local soft limiter used only by he; it does not alter the old path.
-     */
-    if(sourcePeak > 1.0e-8 && processedPeak > sourcePeak)
-    {
-        double peakLimit = sourcePeak * (1.0 + 0.10 * strengthRatio);
-        double knee = peakLimit * 0.85;
-        double range = max(1.0e-9, peakLimit - knee);
-        double normalizer = tanh(1.0);
-        for(int i = 0; i < xLen; i++)
-        {
-            if(weight[i] <= 1.0e-8)
-                continue;
-            double value = processed[i];
-            double magnitude = fabs(value);
-            if(magnitude <= knee)
-                continue;
-            double excess = magnitude - knee;
-            double compressed = knee + range *
-                tanh(excess / range) / normalizer;
-            processed[i] = value < 0.0 ? -compressed : compressed;
-        }
-    }
-
-    for(int i = 0; i < xLen; i++)
-    {
-        if(weight[i] > 1.0e-8)
-            output[i] = processed[i];
-    }
-
-    fft_destroy_plan(forward);
-    fft_destroy_plan(inverse);
-    free(frame);
-    free(processed);
-    free(weight);
-    free(spectrum);
-}
-
 /* ------------------------------------------------------------------ *
  * Loop-seam waveform repair.
  *
  * At a loop rewind the residual overlap-add can cancel itself for a few
  * milliseconds, leaving a short near-silent notch in the middle of an
- * otherwise steady vowel (the "b" pop).  Frame-level patches (cf / ls /
+ * otherwise steady vowel.  Frame-level patches (cf / ls /
  * lf / rs / rf / sv / rv) cannot remove it: they choose which frame is
  * played and how its gain is ramped, but the notch is a waveform-level
  * cancellation and none of them rebuild the missing samples.
@@ -5749,8 +5445,6 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
     prepareMelodyF0(f0, tLen, framePeriod, fs, xLen);
     int loudnessCompensation = getLoudnessCompensation();
     int harmonicCleaning = getHarmonicCleaningStrength();
-    int harmonicEmphasis = getHarmonicEmphasisStrength();
-    int harmonicForce = getHarmonicForceStrength();
     int melodyActive = isAllUnvoiced(f0, tLen) &&
         g_melodyFollow > 0;
     int consonantMs = 0;
@@ -5766,9 +5460,7 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
      * residual grain, which was the source of the artificial grain-density
      * and metallic pitch behaviour in mf.
      */
-    if(melodyActive &&
-       (getHighQualityPitchMode() == 1 ||
-        getHighQualityPitchMode() == 2))
+    if(melodyActive && getHighQualityPitchMode() == 1)
     {
         double *base = (double *)calloc((size_t)xLen, sizeof(double));
         double *shifted = (double *)calloc((size_t)xLen, sizeof(double));
@@ -5783,18 +5475,13 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
             g_melodyFollow = savedMelodyFollow;
 
             double pitchScale = getMelodyPitchScale(fixedDefault_f0);
-            int pitchSucceeded = getHighQualityPitchMode() == 2 ?
-                hybridExtremePitchShift(base, xLen, fs, pitchScale,
-                    shifted) :
-                rubberBandPitchShift(base, xLen, fs, pitchScale, shifted);
+            int pitchSucceeded = rubberBandPitchShift(base, xLen, fs,
+                pitchScale, shifted);
             if(pitchSucceeded)
             {
                 if(loudnessCompensation > 0)
                     applyLoudnessCompensation(shifted, base, xLen, fs,
                         loudnessCompensation);
-                applyHarmonicEmphasis(shifted, xLen, fs, f0, tLen,
-                    framePeriod, harmonicFallback, harmonicEmphasis,
-                    harmonicForce);
                 applyHarmonicCleaning(shifted, xLen, fs, f0, tLen,
                     framePeriod, harmonicFallback, harmonicCleaning);
                 for(int i = 0; i < xLen; i++)
@@ -5836,9 +5523,6 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
                 xLen);
             applyLoudnessCompensation(synthesisOut, reference, xLen, fs,
                 loudnessCompensation);
-            applyHarmonicEmphasis(synthesisOut, xLen, fs, f0, tLen,
-                framePeriod, harmonicFallback, harmonicEmphasis,
-                harmonicForce);
             applyHarmonicCleaning(synthesisOut, xLen, fs, f0, tLen,
                 framePeriod, harmonicFallback, harmonicCleaning);
             free(reference);
@@ -5850,8 +5534,6 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
         ResidualSpecgramLength, fixedResidualSpecgramIndex, volume,
         loopStartFrameHint, loopEndFrameHint, fftl, framePeriod, fs,
         synthesisOut, xLen);
-    applyHarmonicEmphasis(synthesisOut, xLen, fs, f0, tLen,
-        framePeriod, harmonicFallback, harmonicEmphasis, harmonicForce);
     applyHarmonicCleaning(synthesisOut, xLen, fs, f0, tLen,
         framePeriod, harmonicFallback, harmonicCleaning);
 }

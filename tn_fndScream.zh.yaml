@@ -9,7 +9,7 @@ expressions:
     is_flag: true
     flag: t
   extreme_voice:
-    name: W模式（-1无基频，0～50普通分析，>50固定基频）
+    name: W模式（-1不分析，0=现场DIO，50～1000固定基频Hz）
     abbr: WMod
     type: Numerical
     min: -1
@@ -45,11 +45,11 @@ expressions:
     is_flag: true
     flag: mt
   high_quality:
-    name: 变调算法（0=逐颗粒，1=整音符变调，2=极端嗓混合）
+    name: 变调算法（0=逐颗粒，1=整音符变调）
     abbr: Qual
     type: Numerical
     min: 0
-    max: 2
+    max: 1
     default_value: 0
     is_flag: true
     flag: hq
@@ -62,33 +62,6 @@ expressions:
     default_value: 0
     is_flag: true
     flag: hs
-  harmonic_emphasis:
-    name: 旋律谐波峰强调（不添加谐波）
-    abbr: HEmph
-    type: Numerical
-    min: 0
-    max: 100
-    default_value: 0
-    is_flag: true
-    flag: he
-  harmonic_force:
-    name: 强行建立旋律谐波（实验）
-    abbr: HForce
-    type: Numerical
-    min: 0
-    max: 100
-    default_value: 0
-    is_flag: true
-    flag: hf
-  harmonic_onset_offset:
-    name: 谐波清化起点偏移（毫秒）
-    abbr: HOff
-    type: Numerical
-    min: -2000
-    max: 2000
-    default_value: 0
-    is_flag: true
-    flag: ho
   loudness_compensation:
     name: 变调响度补偿
     abbr: Loud
