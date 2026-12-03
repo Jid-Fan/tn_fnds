@@ -2683,6 +2683,422 @@ static int estimateHarmonicBoundaryMs(int fs, int fallbackOutputMs)
     return outputMs;
 }
 
+/*
+ * Worldline-style harmonic cleaning (hs v2).
+ *
+ * The legacy path reconstructs the vowel from an extracted excitation
+ * cycle plus an LPC vocal-tract filter.  Both stages re-introduce artefacts
+ * when the recording does not cooperate: a residual gap becomes a hole in
+ * the excitation track and LPC poles ring on residual spikes.
+ *
+ * This path follows the WORLD recipe instead: the recording only supplies
+ * two slowly varying descriptors, a spectral-envelope track (mouth /
+ * formant shape) and a level contour.  The actual waveform is generated
+ * from scratch as a bank of phase-continuous sines whose amplitudes are
+ * sampled from that envelope track at k * f0.  Nothing extracted from the
+ * recording reaches the output as waveform material, so there is nothing
+ * to carry residual noise back into the clean layer.
+ *
+ * Returns 1 when the replacement was applied, 0 to let the caller fall
+ * back to the legacy path.
+ */
+static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
+                                      const double *f0, int tLen,
+                                      double framePeriod,
+                                      double fallbackFrequency,
+                                      int strength)
+{
+    if(output == NULL || xLen <= 0 || fs <= 0 || strength <= 0)
+        return 0;
+
+    double *source = (double *)malloc(sizeof(double) * (size_t)xLen);
+    if(source == NULL) return 0;
+    for(int i = 0; i < xLen; i++) source[i] = output[i];
+
+    /*
+     * Consonant/unstable-onset protection is identical to the legacy path:
+     * the raw recording keeps the note head, the generated vowel starts
+     * after the detected boundary and crossfades over 20 ms.
+     */
+    int boundaryMs = estimateHarmonicBoundaryMs(fs,
+        max(0, g_harmonicOutputBoundaryMs));
+    boundaryMs = max(0, min(
+        (int)((double)xLen * 1000.0 / (double)fs + 0.5), boundaryMs));
+    int protectedSamples = (int)((double)boundaryMs *
+        (double)fs / 1000.0 + 0.5);
+    protectedSamples = max(0, min(xLen, protectedSamples));
+    int transitionSamples = max(1, (int)((double)fs * 0.020 + 0.5));
+    int transitionStart = max(0, protectedSamples - transitionSamples);
+    if(transitionStart >= xLen - 1)
+    {
+        free(source);
+        return 0;
+    }
+
+    /*
+     * The spectral-envelope track is measured on the original recording
+     * when it is available; the W-1 reconstruction is only a fallback
+     * because it can contain residual holes.
+     */
+    const double *envelopeSource = source;
+    int envelopeLength = xLen;
+    int envelopeStart = min(xLen,
+        protectedSamples + max(transitionSamples,
+            (int)((double)fs * 0.030)));
+    int sourceBoundarySample = 0;
+    int sourceProtectedSample = 0;
+    int haveSourceMapping = 0;
+    if(g_harmonicSource != NULL && g_harmonicSourceLength > 0 &&
+       g_harmonicSourceFs == fs)
+    {
+        envelopeSource = g_harmonicSource;
+        envelopeLength = g_harmonicSourceLength;
+        sourceBoundarySample = (int)((double)g_harmonicSourceBoundaryMs *
+            (double)fs / 1000.0 + 0.5);
+        int consonantMs = 0;
+        if(__argc > 8 && __argv != NULL && __argv[8] != NULL)
+            consonantMs = max(0, atoi(__argv[8]));
+        double stretch = consonantMs > 0 &&
+            g_harmonicOutputBoundaryMs > 0
+            ? (double)g_harmonicOutputBoundaryMs /
+              (double)consonantMs
+            : 1.0;
+        stretch = max(0.25, min(8.0, stretch));
+        int sourceProtected = (int)((double)boundaryMs / stretch *
+            (double)fs / 1000.0 + 0.5);
+        sourceBoundarySample = max(0, min(
+            g_harmonicSourceLength - 1, sourceBoundarySample));
+        sourceProtectedSample = max(sourceBoundarySample,
+            min(g_harmonicSourceLength - 1,
+                sourceBoundarySample + sourceProtected));
+        envelopeStart = sourceProtectedSample +
+            max(transitionSamples, (int)((double)fs * 0.030 + 0.5));
+        haveSourceMapping = 1;
+    }
+    HarmonicEnvelopeTrack vowelTrack;
+    int hasVowelTrack = buildVowelSpectralEnvelopeTrack(
+        envelopeSource, envelopeLength, fs, envelopeStart, &vowelTrack);
+    if(!hasVowelTrack)
+    {
+        free(source);
+        return 0;
+    }
+
+    double *targetFrequency = (double *)malloc(
+        sizeof(double) * (size_t)xLen);
+    double *harmonicTargetRms = (double *)calloc((size_t)xLen,
+        sizeof(double));
+    double *sourceEnergyPrefix = haveSourceMapping
+        ? (double *)calloc((size_t)g_harmonicSourceLength + 1,
+            sizeof(double))
+        : NULL;
+    if(targetFrequency == NULL || harmonicTargetRms == NULL ||
+       (haveSourceMapping && sourceEnergyPrefix == NULL))
+    {
+        free(sourceEnergyPrefix);
+        free(harmonicTargetRms);
+        free(targetFrequency);
+        freeHarmonicEnvelopeTrack(&vowelTrack);
+        free(source);
+        return 0;
+    }
+    buildHarmonicTargetFrequency(targetFrequency, xLen, fs,
+        fallbackFrequency);
+    if(sourceEnergyPrefix != NULL)
+    {
+        for(int i = 0; i < g_harmonicSourceLength; i++)
+            sourceEnergyPrefix[i + 1] = sourceEnergyPrefix[i] +
+                g_harmonicSource[i] * g_harmonicSource[i];
+    }
+
+    /*
+     * Level staging is shared with the legacy path: one stable vowel level
+     * measured after the protected onset, so frame-by-frame shimmer in the
+     * recording cannot modulate the clean layer.
+     */
+    double stableRms = harmonicStableRms(source, xLen, fs,
+        min(xLen, protectedSamples + transitionSamples));
+    if(haveSourceMapping)
+    {
+        int sourceLevelStart = sourceProtectedSample +
+            max(transitionSamples, (int)((double)fs * 0.030 + 0.5));
+        double originalRms = harmonicStableRms(g_harmonicSource,
+            g_harmonicSourceLength, fs, sourceLevelStart);
+        if(originalRms > 1.0e-9) stableRms = originalRms;
+    }
+    if(stableRms <= 1.0e-9)
+        stableRms = harmonicLocalRms(source, xLen,
+            max(0, min(xLen - 1, protectedSamples)),
+            max(1, (int)((double)fs * 0.012 + 0.5)));
+    double targetRms = stableRms * 0.82;
+    for(int i = 0; i < xLen; i++)
+    {
+        double transition = 0.0;
+        if(i >= transitionStart)
+        {
+            transition = i < protectedSamples
+                ? (double)(i - transitionStart) /
+                  (double)max(1, transitionSamples)
+                : 1.0;
+            transition = max(0.0, min(1.0, transition));
+            transition = transition * transition *
+                (3.0 - 2.0 * transition);
+        }
+        harmonicTargetRms[i] = targetRms * transition;
+    }
+
+    /*
+     * Phase-continuous sine bank.  Random initial phases keep the hand-over
+     * free of the fixed-oscillator reset click; a fixed seed keeps renders
+     * reproducible.
+     */
+    const double pi = 3.14159265358979323846;
+    const int harmonicCount = 48;
+    double phases[48];
+    unsigned int rngState = 0x12345678u;
+    for(int h = 0; h < harmonicCount; h++)
+    {
+        rngState = rngState * 1664525u + 1013904223u;
+        phases[h] = 2.0 * pi * (double)(rngState >> 8) / 16777216.0;
+    }
+
+    double *harmonicOutput = (double *)calloc((size_t)xLen,
+        sizeof(double));
+    if(harmonicOutput == NULL)
+    {
+        free(sourceEnergyPrefix);
+        free(harmonicTargetRms);
+        free(targetFrequency);
+        freeHarmonicEnvelopeTrack(&vowelTrack);
+        free(source);
+        return 0;
+    }
+
+    double referenceFrequency = targetFrequency[
+        max(0, min(xLen - 1, transitionStart))];
+    double smoothedFrequency = referenceFrequency;
+    double frequencyFollower = 1.0 - exp(-1.0 /
+        max(1.0, (double)fs * 0.012));
+    double upperHarmonicAttackSamples = max(1.0,
+        (double)fs * 0.040);
+
+    for(int i = transitionStart; i < xLen; i++)
+    {
+        double frequency = getHarmonicFrequencyAt(f0, tLen, i, xLen, fs,
+            framePeriod, targetFrequency[i]);
+        if(smoothedFrequency <= 1.0)
+            smoothedFrequency = frequency;
+        else
+            smoothedFrequency += (frequency - smoothedFrequency) *
+                frequencyFollower;
+        frequency = max(20.0, smoothedFrequency);
+
+        int envelopeSample = i;
+        if(haveSourceMapping)
+        {
+            double mapped = mapHarmonicSourcePosition(i, xLen,
+                protectedSamples, sourceBoundarySample,
+                sourceProtectedSample, g_harmonicSourceLength - 1);
+            envelopeSample = (int)(mapped + 0.5);
+        }
+
+        double harmonicLevel = harmonicTargetRms[i];
+        if(sourceEnergyPrefix != NULL && harmonicLevel > 0.0)
+        {
+            /*
+             * Slow level contour from the recording (24 ms window):
+             * keeps syllable/vowel articulation, rejects shimmer.
+             */
+            int centre = max(0, min(g_harmonicSourceLength - 1,
+                envelopeSample));
+            int radius = max(1, (int)((double)fs * 0.012 + 0.5));
+            int begin = max(0, centre - radius);
+            int end = min(g_harmonicSourceLength, centre + radius + 1);
+            double localRms = sqrt(max(0.0,
+                (sourceEnergyPrefix[end] - sourceEnergyPrefix[begin]) /
+                (double)max(1, end - begin)));
+            double envelopeRatio = stableRms > 1.0e-9
+                ? localRms / stableRms : 1.0;
+            envelopeRatio = pow(max(0.35, min(2.2,
+                envelopeRatio)), 0.65);
+            harmonicLevel *= max(0.55, min(1.45, envelopeRatio));
+        }
+
+        double sumSquares = 0.0;
+        double harmonicValue = 0.0;
+        double upperHarmonicAttackSamplesLocal =
+            upperHarmonicAttackSamples;
+        for(int h = 1; h <= harmonicCount; h++)
+        {
+            double harmonicFrequency = frequency * (double)h;
+            double highBandGain = 1.0;
+            const double highBandStart = 9000.0;
+            const double highBandEnd = 15000.0;
+            if(harmonicFrequency > highBandStart)
+            {
+                double fraction = (harmonicFrequency - highBandStart) /
+                    (highBandEnd - highBandStart);
+                fraction = max(0.0, min(1.0, fraction));
+                highBandGain = 0.5 + 0.5 * cos(pi * fraction);
+            }
+            if(harmonicFrequency >= highBandEnd) highBandGain = 0.0;
+            double antiAliasGain = 1.0;
+            const double antiAliasStart = 0.36 * (double)fs;
+            const double antiAliasEnd = 0.48 * (double)fs;
+            if(harmonicFrequency > antiAliasStart)
+            {
+                double fraction = (harmonicFrequency - antiAliasStart) /
+                    (antiAliasEnd - antiAliasStart);
+                fraction = max(0.0, min(1.0, fraction));
+                antiAliasGain = 0.5 + 0.5 * cos(pi * fraction);
+            }
+            if(harmonicFrequency >= antiAliasEnd) antiAliasGain = 0.0;
+            highBandGain *= antiAliasGain;
+            if(highBandGain <= 1.0e-5)
+            {
+                /*
+                 * Silent partials must still advance their phase so a
+                 * later re-entry does not pop.
+                 */
+                phases[h - 1] += 2.0 * pi * harmonicFrequency /
+                    (double)fs;
+                if(phases[h - 1] > 2.0 * pi)
+                    phases[h - 1] -= 2.0 * pi *
+                        floor(phases[h - 1] / (2.0 * pi));
+                continue;
+            }
+
+            double upperHarmonicAttack = 1.0;
+            if(harmonicFrequency > 1800.0)
+            {
+                double attackFraction = (double)(i - transitionStart) /
+                    upperHarmonicAttackSamplesLocal;
+                attackFraction = max(0.0, min(1.0, attackFraction));
+                upperHarmonicAttack = attackFraction * attackFraction *
+                    (3.0 - 2.0 * attackFraction);
+            }
+
+            /*
+             * Amplitude straight from the measured envelope track.  The
+             * mild compression keeps one strong formant from letting a
+             * single partial dominate the whole layer.
+             */
+            double localReference = 1.0;
+            double spectral = sampleHarmonicEnvelopeTrack(&vowelTrack,
+                envelopeSample, fs, harmonicFrequency, &localReference);
+            double amplitude = pow(
+                max(0.25, min(4.0, spectral / localReference)), 0.55);
+            amplitude *= highBandGain * upperHarmonicAttack;
+
+            phases[h - 1] += 2.0 * pi * harmonicFrequency / (double)fs;
+            if(phases[h - 1] > 2.0 * pi)
+                phases[h - 1] -= 2.0 * pi *
+                    floor(phases[h - 1] / (2.0 * pi));
+            sumSquares += amplitude * amplitude;
+            harmonicValue += amplitude * sin(phases[h - 1]);
+        }
+
+        double harmonicRms = sqrt(max(1.0e-12, sumSquares * 0.5));
+        harmonicOutput[i] = harmonicValue / harmonicRms *
+            harmonicLevel;
+    }
+
+    /*
+     * Level correction, peak limiting and the crossfade against the raw
+     * recording are identical to the legacy path; the generated layer just
+     * no longer mixes in an extracted waveform component.
+     */
+    double *harmonicEnergyPrefix = (double *)calloc(
+        (size_t)xLen + 1, sizeof(double));
+    if(harmonicEnergyPrefix == NULL)
+    {
+        free(harmonicOutput);
+        free(sourceEnergyPrefix);
+        free(harmonicTargetRms);
+        free(targetFrequency);
+        freeHarmonicEnvelopeTrack(&vowelTrack);
+        free(source);
+        return 0;
+    }
+    for(int i = 0; i < xLen; i++)
+        harmonicEnergyPrefix[i + 1] = harmonicEnergyPrefix[i] +
+            harmonicOutput[i] * harmonicOutput[i];
+
+    int harmonicRadius = max(1, (int)((double)fs * 0.045 + 0.5));
+    double levelCorrection = 1.0;
+    double correctionFollower = 1.0 - exp(-1.0 /
+        max(1.0, (double)fs * 0.020));
+    double textureAlpha = 1.0 - exp(-2.0 * pi * 1800.0 /
+        (double)fs);
+    double lowPassOne = 0.0;
+    double lowPassTwo = 0.0;
+    for(int i = transitionStart; i < xLen; i++)
+    {
+        double transition;
+        if(i < protectedSamples)
+        {
+            transition = (double)(i - transitionStart) /
+                (double)max(1, transitionSamples);
+            transition = transition * transition *
+                (3.0 - 2.0 * transition);
+        }
+        else
+        {
+            transition = 1.0;
+        }
+        double mix = (double)strength / 100.0 * transition;
+
+        int begin = max(transitionStart, i - harmonicRadius);
+        int end = min(xLen, i + harmonicRadius + 1);
+        int count = max(1, end - begin);
+        double localEnergy = (harmonicEnergyPrefix[end] -
+            harmonicEnergyPrefix[begin]) / (double)count;
+        double localRms = sqrt(max(0.0, localEnergy));
+        double desiredRms = harmonicTargetRms[i];
+        double desiredCorrection = 1.0;
+        if(desiredRms <= 1.0e-8)
+            desiredCorrection = 0.0;
+        else if(localRms > 1.0e-8)
+            desiredCorrection = desiredRms / localRms;
+        desiredCorrection = max(0.12, min(2.00, desiredCorrection));
+        double correctionTime = desiredCorrection < levelCorrection
+            ? 0.004 : 0.012;
+        double correctionAlpha = 1.0 - exp(-1.0 /
+            max(1.0, (double)fs * correctionTime));
+        levelCorrection += (desiredCorrection - levelCorrection) *
+            max(correctionFollower, correctionAlpha);
+
+        double attack = (double)(i - transitionStart) /
+            (double)max(1, (int)((double)fs * 0.020 + 0.5));
+        attack = max(0.0, min(1.0, attack));
+        attack = attack * attack * (3.0 - 2.0 * attack);
+        double harmonicForMix = harmonicOutput[i] *
+            levelCorrection * attack;
+        double harmonicPeakLimit = max(0.18, targetRms * 3.2);
+        harmonicForMix = harmonicPeakLimit * tanh(
+            harmonicForMix / harmonicPeakLimit);
+
+        double sourceForMix = source[i];
+        lowPassOne += textureAlpha * (sourceForMix - lowPassOne);
+        lowPassTwo += textureAlpha * (lowPassOne - lowPassTwo);
+        double sourceTexture = sourceForMix - lowPassTwo;
+        double sourceGain = cos(0.5 * pi * mix);
+        double textureGain = 0.12 * (1.0 - mix);
+        double harmonicGain = sin(0.5 * pi * mix);
+        output[i] = sourceForMix * sourceGain +
+            sourceTexture * textureGain + harmonicForMix * harmonicGain;
+    }
+
+    free(harmonicEnergyPrefix);
+    free(harmonicOutput);
+    free(sourceEnergyPrefix);
+    free(harmonicTargetRms);
+    free(targetFrequency);
+    freeHarmonicEnvelopeTrack(&vowelTrack);
+    free(source);
+    return 1;
+}
+
 static void applyHarmonicCleaning(double *output, int xLen, int fs,
                                   const double *f0, int tLen,
                                   double framePeriod,
@@ -2690,6 +3106,14 @@ static void applyHarmonicCleaning(double *output, int xLen, int fs,
                                   int strength)
 {
     if(output == NULL || xLen <= 0 || fs <= 0 || strength <= 0)
+        return;
+
+    /*
+     * Try the worldline-style rebuild first; fall back to the legacy
+     * excitation/LPC path only when it cannot build its envelope track.
+     */
+    if(applyHarmonicCleaningWorld(output, xLen, fs, f0, tLen,
+        framePeriod, fallbackFrequency, strength))
         return;
 
     double *source = (double *)malloc(sizeof(double) * (size_t)xLen);
