@@ -2724,14 +2724,20 @@ static double estimateOutputPitchAutocorr(const double *x, int xLen, int fs,
      * vs 490 on maiko), and with an 800 Hz ceiling that pseudo-peak wins.
      */
     int lagLo = fs / 600, lagHi = fs / 70;
+    /*
+     * The autocorrelation reads x[pos + lag + i], so the window budget
+     * must reserve room for the largest lag too - otherwise the last
+     * windows read past the end of the malloc'd buffer and crash with
+     * 0xC0000005 depending on where the heap happens to end.
+     */
     if(lagHi >= win) lagHi = win - 2;
-    if(lagHi - lagLo < 4 || startSample + win > xLen || win <= 0)
+    if(lagHi - lagLo < 4 || startSample + win + lagHi > xLen || win <= 0)
         return 0.0;
 
     double values[64];
     int count = 0;
     for(int pos = startSample;
-        pos + win <= xLen && count < 64; pos += hop)
+        pos + win + lagHi <= xLen && count < 64; pos += hop)
     {
         double energy = 0.0;
         for(int i = 0; i < win; i++) energy += x[pos + i] * x[pos + i];
