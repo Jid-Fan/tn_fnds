@@ -42,6 +42,68 @@ extern char **__argv;
 static double *g_melodyF0 = NULL;
 static int g_melodyF0Length = 0;
 static int g_melodyFollow = 0;
+
+/*
+ * Output-side pitch track.
+ *
+ * The rebuild (hs) must pulse at exactly the pitch the listener hears at
+ * each moment of the OUTPUT. Every synthesis path advances an output clock
+ * by 1/currentF0 per source grain, so the source-frame index and the
+ * output-sample position are two different time bases: on a note with
+ * pitch bends and a pitch ratio far from 1 they drift apart by a large
+ * factor. Indexing a source-frame pitch curve by output frame therefore
+ * warps every bend (observed as whole-song detune).
+ *
+ * Instead of reconstructing the mapping, the synthesis loops report the
+ * pitch they actually used at the output position they wrote to. The
+ * track is sampled on the same 5 ms grid WORLD uses.
+ */
+static double *g_outputPitchTrack = NULL;
+static int g_outputPitchTrackFrames = 0;
+static int g_outputPitchTrackWritten = 0;
+
+static void outputPitchTrackReset(int xLen, int fs)
+{
+    if(g_outputPitchTrack != NULL)
+    {
+        free(g_outputPitchTrack);
+        g_outputPitchTrack = NULL;
+    }
+    g_outputPitchTrackFrames = 0;
+    g_outputPitchTrackWritten = 0;
+    if(xLen <= 0 || fs <= 0) return;
+    g_outputPitchTrackFrames = (int)((double)xLen * 1000.0 /
+        (double)fs / 5.0) + 2;
+    g_outputPitchTrack = (double *)calloc(
+        (size_t)g_outputPitchTrackFrames, sizeof(double));
+}
+
+/*
+ * Record the pitch used for the grain written at output sample
+ * `position`. Positions arrive in increasing order per path, so every
+ * frame from the last written one up to this position is filled with the
+ * pitch that was in effect. Returns 0 when the track is unavailable.
+ */
+static void outputPitchTrackRecord(int position, double pitch, int fs)
+{
+    if(g_outputPitchTrack == NULL || fs <= 0 || pitch <= 1.0) return;
+    int frame = (int)((double)position * 1000.0 / (double)fs / 5.0);
+    if(frame < 0) frame = 0;
+    if(frame >= g_outputPitchTrackFrames)
+        frame = g_outputPitchTrackFrames - 1;
+    /*
+     * Frames between the previous grain and this one belong to the
+     * previous grain, so they keep its pitch; only the frame this grain
+     * starts in takes the new pitch.
+     */
+    double previous = g_outputPitchTrackWritten > 0 ?
+        g_outputPitchTrack[g_outputPitchTrackWritten - 1] : pitch;
+    for(int i = g_outputPitchTrackWritten; i < frame; i++)
+        g_outputPitchTrack[i] = previous;
+    g_outputPitchTrack[frame] = pitch;
+    if(frame + 1 > g_outputPitchTrackWritten)
+        g_outputPitchTrackWritten = frame + 1;
+}
 static const double *g_harmonicSource = NULL;
 static int g_harmonicSourceLength = 0;
 static int g_harmonicSourceFs = 0;
@@ -2955,12 +3017,34 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
         int overrideFrames = 0;
         double overrideSum = 0.0;
 #ifdef TN_HS_PITCH_DEBUG
-        fprintf(stderr, "[hs-debug] enter: outOverride=%.1f g_ref=%.1f curve=%p frames=%d\n",
+        fprintf(stderr, "[hs-debug] enter: outOverride=%.1f g_ref=%.1f curve=%p frames=%d track=%p written=%d\n",
             outputF0Override, g_sampleReferenceF0, (const void*)outputF0Curve,
-            worldFrames);
+            worldFrames, (const void*)g_outputPitchTrack,
+            g_outputPitchTrackWritten);
 #endif
+        /*
+         * Preferred source: the pitch track the synthesis loops recorded
+         * while rendering this very note. It is indexed by OUTPUT position,
+         * which is the only time base the rebuild cares about - a
+         * source-frame curve indexed as output frames warps every pitch
+         * bend (the whole-song detune with mf100 + hs100).
+         */
+        int trackFrames = min(worldFrames, g_outputPitchTrackWritten);
+        for(int i = 0; i < trackFrames; i++)
+        {
+            double pitch = g_outputPitchTrack[i];
+            if(pitch > 1.0)
+            {
+                worldF0[i] = pitch;
+                overrideFrames++;
+                overrideSum += log(pitch);
+            }
+        }
         for(int i = 0; i < worldFrames; i++)
         {
+            if(trackFrames > 0 && i < trackFrames &&
+               g_outputPitchTrack[i] > 1.0)
+                continue;
             double pitch = 0.0;
             if(outputF0Curve != NULL && outputF0Curve[i] > 1.0)
                 pitch = outputF0Curve[i];
@@ -2973,6 +3057,29 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
                 overrideSum += log(pitch);
             }
         }
+#ifdef TN_HS_PITCH_DEBUG
+        if(trackFrames > 0)
+        {
+            double lo = 1e9, hi = 0.0;
+            for(int i = 0; i < trackFrames; i++)
+            {
+                double p = g_outputPitchTrack[i];
+                if(p > 1.0)
+                {
+                    if(p < lo) lo = p;
+                    if(p > hi) hi = p;
+                }
+            }
+            fprintf(stderr, "[hs-track] frames=%d min=%.1f max=%.1f span=%.0fcents\n",
+                trackFrames, lo, hi,
+                (lo > 1.0 && hi > 1.0) ?
+                    1200.0 * log(hi / lo) / log(2.0) : 0.0);
+            fprintf(stderr, "[hs-track] curve:");
+            for(int i = 0; i < trackFrames; i += 7)
+                fprintf(stderr, " %.0f", g_outputPitchTrack[i]);
+            fprintf(stderr, "\n");
+        }
+#endif
         if(overrideFrames > 0)
         {
             /*
@@ -2993,9 +3100,10 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
              * way: their per-frame curve encodes the note's pitch bends,
              * and collapsing it to one measured constant flattens every
              * bend (observed as whole-song detune with mf100 + hs100).
-             * The melody clock is the pitch authority there.
+             * The same applies to the recorded output track - it is the
+             * pitch the synthesis actually used, frame by frame.
              */
-            if(outputF0Curve == NULL &&
+            if(outputF0Curve == NULL && trackFrames <= 0 &&
                overridePitch > 40.0 && overridePitch < 2000.0)
             {
                 int probeStart = min(xLen - 1,
@@ -4509,7 +4617,7 @@ static int renderForwardWaveBlock(int startFrame, int frameCount,
                                   int *fixedResidualSpecgramIndex,
                                   double **aperiodicity, double *volume,
                                   double *frameGain, double framePeriod,
-                                  int fs, double **blockOut)
+                                  int fs, int outputBase, double **blockOut)
 {
     if(frameCount < 2) return 0;
 
@@ -4545,6 +4653,7 @@ static int renderForwardWaveBlock(int startFrame, int frameCount,
             residualSpecgramLength, fixedResidualSpecgramIndex,
             aperiodicity, volume, block, blockLength, resampledLength);
 
+        outputPitchTrackRecord(outputBase + position, currentF0, fs);
         currentTime += 1.0 / currentF0;
     }
 
@@ -4619,6 +4728,15 @@ static int renderMelodyTextureChunk(
      */
     int outputLength = sourceLength;
     int outputStep = max(1, (int)(targetStep + 0.5));
+
+    /*
+     * The chunk keeps the texture intact and only moves grains closer or
+     * farther apart, so the pitch heard across this chunk is the mean of
+     * the per-frame target pitches that produced targetStep.
+     */
+    if(advanceCount > 0 && targetStep > 1.0)
+        outputPitchTrackRecord(outputPosition,
+            (double)advanceCount * (double)fs / targetStep, fs);
 
     for(int j = 0; j < outputLength; j++)
     {
@@ -4858,7 +4976,7 @@ static int synthesisWaveformPingPong(
         int blockLength = renderForwardWaveBlock(cycleStartFrame,
             cycleLength, fixedDefault_f0, f0, residualSpecgramLength,
             fixedResidualSpecgramIndex, aperiodicity, volume, frameGain,
-            framePeriod, fs, &block);
+            framePeriod, fs, outputPosition, &block);
         free(frameGain);
         if(blockLength <= 0 || block == NULL) break;
 
@@ -5954,6 +6072,12 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
             double variation = ((double)(w1RandomState & 0xffffu) / 65535.0) * 2.0 - 1.0;
             currentF0 *= 1.0 + W1_CLOCK_JITTER * variation;
         }
+        /*
+         * Report the pitch this grain was written with, at the output
+         * position it occupies. The rebuild reads this track so its pulse
+         * rate matches the rendered note frame by frame.
+         */
+        outputPitchTrackRecord(currentPosition, currentF0, fs);
         currentTime += 1.0 / currentF0;
 
         /*
@@ -5996,6 +6120,13 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
     prepareMelodyF0(f0, tLen, framePeriod, fs, xLen);
     int loudnessCompensation = getLoudnessCompensation();
     int harmonicCleaning = getHarmonicCleaningStrength();
+    /*
+     * Allocate the output pitch track before any rendering so every
+     * synthesis path can report the pitch it writes with. Only needed when
+     * the rebuild is active; hs0 renders stay byte-identical.
+     */
+    if(harmonicCleaning > 0)
+        outputPitchTrackReset(xLen, fs);
     int melodyActive = isAllUnvoiced(f0, tLen) &&
         g_melodyFollow > 0;
     int consonantMs = 0;
@@ -6033,7 +6164,12 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
                 /*
                  * After the continuous shift the note carries one fixed
                  * pitch: the sample reference moved by the same ratio.
+                 * The grain-clock track recorded during the base render
+                 * describes the unshifted note, so it must not leak into
+                 * the rebuild here.
                  */
+                if(harmonicCleaning > 0)
+                    outputPitchTrackReset(xLen, fs);
                 double hqReferenceF0 = g_sampleReferenceF0 > 1.0 ?
                     g_sampleReferenceF0 : fixedDefault_f0;
                 double hqOutputF0 = hqReferenceF0 * pitchScale;
@@ -6075,6 +6211,13 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
                 loopEndFrameHint, fftl, framePeriod, fs, reference, xLen);
             g_melodyFollow = savedMelodyFollow;
 
+            /*
+             * Discard the reference render's pitch report: it ran with
+             * melody following off, so its track describes a different
+             * pitch than the note the listener hears.
+             */
+            if(harmonicCleaning > 0)
+                outputPitchTrackReset(xLen, fs);
             synthesisPt101Impl(fixedDefault_f0, f0, tLen,
                 aperiodicity, ResidualSpecgramLength,
                 fixedResidualSpecgramIndex, volume, loopStartFrameHint,
@@ -6122,6 +6265,8 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
         }
     }
 
+    if(harmonicCleaning > 0)
+        outputPitchTrackReset(xLen, fs);
     synthesisPt101Impl(fixedDefault_f0, f0, tLen, aperiodicity,
         ResidualSpecgramLength, fixedResidualSpecgramIndex, volume,
         loopStartFrameHint, loopEndFrameHint, fftl, framePeriod, fs,
