@@ -42,6 +42,11 @@ extern char **__argv;
 static double *g_melodyF0 = NULL;
 static int g_melodyF0Length = 0;
 static int g_melodyFollow = 0;
+/* True only for W-1/all-unvoiced notes driven by mf. */
+static int g_melodyOutputActive = 0;
+/* Melody target sampled on the rendered note timeline, not source frames. */
+static double *g_outputMelodyF0 = NULL;
+static int g_outputMelodyF0Length = 0;
 
 /*
  * Output-side pitch track.
@@ -84,6 +89,18 @@ static void outputPitchTrackReset(int xLen, int fs)
  * frame from the last written one up to this position is filled with the
  * pitch that was in effect. Returns 0 when the track is unavailable.
  */
+static void outputPitchTrackSet(int position, double pitch, int fs)
+{
+    if(g_outputPitchTrack == NULL || fs <= 0 || pitch <= 1.0) return;
+    int frame = (int)((double)position * 1000.0 / (double)fs / 5.0);
+    if(frame < 0) frame = 0;
+    if(frame >= g_outputPitchTrackFrames)
+        frame = g_outputPitchTrackFrames - 1;
+    g_outputPitchTrack[frame] = pitch;
+    if(frame + 1 > g_outputPitchTrackWritten)
+        g_outputPitchTrackWritten = frame + 1;
+}
+
 static void outputPitchTrackRecord(int position, double pitch, int fs)
 {
     if(g_outputPitchTrack == NULL || fs <= 0 || pitch <= 1.0) return;
@@ -217,33 +234,71 @@ int getStableLoopEnabled(void)
     return g_stableLoopEnabled;
 }
 
-static double getSynthesisF0(double fixedDefault_f0, double *f0,
-                             int sourceFrame)
+static double getSynthesisF0At(double fixedDefault_f0, double *f0,
+                               int sourceFrame, int outputSample,
+                               int fs)
 {
+    /*
+     * OpenUtau's normal voiced path has already applied its vibrato and
+     * pitch-bend curve to f0 in test.cpp. That curve is authoritative and
+     * must not be sampled again here. The output-time melody curve is only
+     * for W-1/all-unvoiced notes, where f0 is intentionally all zero.
+     */
     if(f0[sourceFrame] != 0.0) return f0[sourceFrame];
 
-    if(g_melodyF0 != NULL && g_melodyFollow > 0 &&
-       sourceFrame >= 0 && sourceFrame < g_melodyF0Length &&
-       g_melodyF0[sourceFrame] > 1.0)
+    if(g_melodyOutputActive && g_melodyFollow > 0)
     {
-        double targetF0 = g_melodyF0[sourceFrame];
-        double strength = (double)g_melodyFollow / 100.0;
+        double targetF0 = 0.0;
+        double referenceF0 = 0.0;
+
         /*
-         * Interpolate the grain clock between the sample's reference pitch
-         * and the requested melody. With a measured reference the endpoints
-         * are physically meaningful: at strength 1 the output pitch equals
-         * the note pitch instead of being offset by the sample's distance
-         * from DEFAULT_F0.
+         * Melody control is defined in note/output time. The old code used
+         * g_melodyF0[sourceFrame], which made a loop restart the bend/vibrato
+         * curve whenever it revisited a source frame. Use the output clock
+         * whenever the caller knows its output position.
          */
-        double referenceF0 = lookupFrqCurve(sourceFrame);
-        if(referenceF0 <= 0.0)
+        if(outputSample >= 0 && fs > 0 &&
+           g_outputMelodyF0 != NULL && g_outputMelodyF0Length > 0)
+        {
+            double pos = (double)outputSample * 1000.0 /
+                (double)fs / 5.0;
+            int left = (int)floor(pos);
+            if(left < 0) left = 0;
+            if(left >= g_outputMelodyF0Length)
+                left = g_outputMelodyF0Length - 1;
+            int right = min(g_outputMelodyF0Length - 1, left + 1);
+            double fraction = pos - (double)left;
+            targetF0 = g_outputMelodyF0[left] * (1.0 - fraction) +
+                g_outputMelodyF0[right] * fraction;
             referenceF0 = g_sampleReferenceF0 > 1.0 ?
                 g_sampleReferenceF0 : fixedDefault_f0;
-        return exp(log(max(1.0, referenceF0)) * (1.0 - strength) +
-                   log(targetF0) * strength);
+        }
+        else if(g_melodyF0 != NULL && sourceFrame >= 0 &&
+                sourceFrame < g_melodyF0Length &&
+                g_melodyF0[sourceFrame] > 1.0)
+        {
+            targetF0 = g_melodyF0[sourceFrame];
+            referenceF0 = lookupFrqCurve(sourceFrame);
+            if(referenceF0 <= 0.0)
+                referenceF0 = g_sampleReferenceF0 > 1.0 ?
+                    g_sampleReferenceF0 : fixedDefault_f0;
+        }
+
+        if(targetF0 > 1.0)
+        {
+            double strength = (double)g_melodyFollow / 100.0;
+            return exp(log(max(1.0, referenceF0)) * (1.0 - strength) +
+                       log(targetF0) * strength);
+        }
     }
 
     return fixedDefault_f0;
+}
+
+static double getSynthesisF0(double fixedDefault_f0, double *f0,
+                             int sourceFrame)
+{
+    return getSynthesisF0At(fixedDefault_f0, f0, sourceFrame, -1, 0);
 }
 
 static int getReverseLoopMode()
@@ -3030,31 +3085,67 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
          * bend (the whole-song detune with mf100 + hs100).
          */
         int trackFrames = min(worldFrames, g_outputPitchTrackWritten);
-        for(int i = 0; i < trackFrames; i++)
+        /*
+         * W-1 + mf has no authoritative voiced f0 in the source frames.
+         * Its authoritative pitch is the OpenUtau vibrato/bend curve, not
+         * the grain-clock report: the latter is quantized at grain starts
+         * and can turn a smooth vibrato step into a 200-cent jump. For
+         * ordinary voiced notes, f0 already contains OpenUtau's vibrato and
+         * the output track remains the fallback for hs.
+         */
+        if(g_melodyOutputActive && outputF0Override <= 1.0 &&
+           g_outputMelodyF0 != NULL && g_outputMelodyF0Length > 0)
         {
-            double pitch = g_outputPitchTrack[i];
-            if(pitch > 1.0)
+            int curveFrames = min(worldFrames, g_outputMelodyF0Length);
+#ifdef TN_HS_PITCH_DEBUG
+            fprintf(stderr, "[hs-world-f0] direct curve frames=%d values:", curveFrames);
+            for(int i = 0; i < curveFrames; i += 7)
+                fprintf(stderr, " %.0f", g_outputMelodyF0[i]);
+            fprintf(stderr, "\n");
+            fprintf(stderr, "[hs-world-f0] neighborhood:");
+            for(int i = 125; i <= 136 && i < curveFrames; i++)
+                fprintf(stderr, " %d:%.1f", i, g_outputMelodyF0[i]);
+            fprintf(stderr, "\n");
+#endif
+            for(int i = 0; i < curveFrames; i++)
             {
-                worldF0[i] = pitch;
-                overrideFrames++;
-                overrideSum += log(pitch);
+                double pitch = g_outputMelodyF0[i];
+                if(pitch > 1.0)
+                {
+                    worldF0[i] = pitch;
+                    overrideFrames++;
+                    overrideSum += log(pitch);
+                }
             }
         }
-        for(int i = 0; i < worldFrames; i++)
+        else
         {
-            if(trackFrames > 0 && i < trackFrames &&
-               g_outputPitchTrack[i] > 1.0)
-                continue;
-            double pitch = 0.0;
-            if(outputF0Curve != NULL && outputF0Curve[i] > 1.0)
-                pitch = outputF0Curve[i];
-            else if(outputF0Override > 1.0)
-                pitch = outputF0Override;
-            if(pitch > 1.0)
+            for(int i = 0; i < trackFrames; i++)
             {
-                worldF0[i] = pitch;
-                overrideFrames++;
-                overrideSum += log(pitch);
+                double pitch = g_outputPitchTrack[i];
+                if(pitch > 1.0)
+                {
+                    worldF0[i] = pitch;
+                    overrideFrames++;
+                    overrideSum += log(pitch);
+                }
+            }
+            for(int i = 0; i < worldFrames; i++)
+            {
+                if(trackFrames > 0 && i < trackFrames &&
+                   g_outputPitchTrack[i] > 1.0)
+                    continue;
+                double pitch = 0.0;
+                if(outputF0Curve != NULL && outputF0Curve[i] > 1.0)
+                    pitch = outputF0Curve[i];
+                else if(outputF0Override > 1.0)
+                    pitch = outputF0Override;
+                if(pitch > 1.0)
+                {
+                    worldF0[i] = pitch;
+                    overrideFrames++;
+                    overrideSum += log(pitch);
+                }
             }
         }
 #ifdef TN_HS_PITCH_DEBUG
@@ -3070,14 +3161,50 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
                     if(p > hi) hi = p;
                 }
             }
-            fprintf(stderr, "[hs-track] frames=%d min=%.1f max=%.1f span=%.0fcents\n",
+            double maxStepCents = 0.0;
+            int maxStepIndex = -1;
+            for(int i = 1; i < trackFrames; i++)
+            {
+                if(g_outputPitchTrack[i] > 1.0 &&
+                   g_outputPitchTrack[i - 1] > 1.0)
+                {
+                    double step = fabs(1200.0 * log(
+                        g_outputPitchTrack[i] /
+                        g_outputPitchTrack[i - 1]) / log(2.0));
+                    if(step > maxStepCents)
+                    {
+                        maxStepCents = step;
+                        maxStepIndex = i;
+                    }
+                }
+            }
+            fprintf(stderr, "[hs-track] frames=%d min=%.1f max=%.1f span=%.0fcents maxStep=%.0fcents@%d\n",
                 trackFrames, lo, hi,
                 (lo > 1.0 && hi > 1.0) ?
-                    1200.0 * log(hi / lo) / log(2.0) : 0.0);
+                    1200.0 * log(hi / lo) / log(2.0) : 0.0,
+                maxStepCents, maxStepIndex);
             fprintf(stderr, "[hs-track] curve:");
             for(int i = 0; i < trackFrames; i += 7)
                 fprintf(stderr, " %.0f", g_outputPitchTrack[i]);
             fprintf(stderr, "\n");
+            if(maxStepIndex >= 0)
+                fprintf(stderr, "[hs-track] jump-neighborhood: %d:%.1f %d:%.1f %d:%.1f %d:%.1f\n",
+                    max(0, maxStepIndex - 2),
+                    g_outputPitchTrack[max(0, maxStepIndex - 2)],
+                    max(0, maxStepIndex - 1),
+                    g_outputPitchTrack[max(0, maxStepIndex - 1)],
+                    maxStepIndex,
+                    g_outputPitchTrack[maxStepIndex],
+                    min(trackFrames - 1, maxStepIndex + 1),
+                    g_outputPitchTrack[min(trackFrames - 1, maxStepIndex + 1)]);
+            if(g_outputMelodyF0 != NULL)
+            {
+                fprintf(stderr, "[hs-track] target-neighborhood:");
+                for(int k = max(0, maxStepIndex - 2);
+                    k <= min(trackFrames - 1, maxStepIndex + 1); k++)
+                    fprintf(stderr, " %d:%.1f", k, g_outputMelodyF0[k]);
+                fprintf(stderr, "\n");
+            }
         }
 #endif
         if(overrideFrames > 0)
@@ -4358,8 +4485,12 @@ static void prepareMelodyF0(double *f0, int tLen, double framePeriod,
     {
         free(g_melodyF0);
         g_melodyF0 = NULL;
+        free(g_outputMelodyF0);
+        g_outputMelodyF0 = NULL;
         g_melodyF0Length = 0;
+        g_outputMelodyF0Length = 0;
         g_melodyFollow = 0;
+        g_melodyOutputActive = 0;
         return;
     }
 
@@ -4371,8 +4502,12 @@ static void prepareMelodyF0(double *f0, int tLen, double framePeriod,
 
     free(g_melodyF0);
     g_melodyF0 = NULL;
+    free(g_outputMelodyF0);
+    g_outputMelodyF0 = NULL;
     g_melodyF0Length = 0;
+    g_outputMelodyF0Length = 0;
     g_melodyFollow = 0;
+    g_melodyOutputActive = 0;
     if(strength <= 0) return;
 
     g_melodyF0 = (double *)malloc(sizeof(double) * tLen);
@@ -4422,6 +4557,38 @@ static void prepareMelodyF0(double *f0, int tLen, double framePeriod,
             pow(2.0, bend / 1200.0);
     }
 
+    /*
+     * Build the melody curve directly on the OUTPUT timeline. The encoded
+     * UTAU pitch-bend stream is sampled every pitchStep samples in the
+     * rendered note. Re-mapping g_melodyF0 (which is a source-frame curve)
+     * onto xLen would resample the bend/vibrato a second time and change its
+     * rate; that was the source of the strange vibrato in the previous fix.
+     */
+    g_outputMelodyF0Length = (int)((double)xLen * 1000.0 /
+        (double)fs / 5.0) + 2;
+    g_outputMelodyF0 = (double *)malloc(sizeof(double) *
+        (size_t)g_outputMelodyF0Length);
+    if(g_outputMelodyF0 != NULL)
+    {
+        for(int i = 0; i < g_outputMelodyF0Length; i++)
+        {
+            double bend = 0.0;
+            if(pitch != NULL && pitchStep > 0)
+            {
+                double outputSample = (double)i * (double)fs * 0.005;
+                double pitchPosition = outputSample /
+                    (double)pitchStep;
+                int left = (int)floor(pitchPosition);
+                double fraction = pitchPosition - floor(pitchPosition);
+                left = max(0, min(pitchLength, left));
+                int right = min(pitchLength, left + 1);
+                bend = pitch[left] * (1.0 - fraction) +
+                    pitch[right] * fraction;
+            }
+            g_outputMelodyF0[i] = targetF0 *
+                pow(2.0, bend / 1200.0);
+        }
+    }
     free(pitch);
 }
 
@@ -4625,8 +4792,9 @@ static int renderForwardWaveBlock(int startFrame, int frameCount,
     for(int i = 0; i < frameCount; i++)
     {
         int sourceFrame = startFrame + i;
-        double currentF0 = getSynthesisF0(fixedDefault_f0, f0,
-            sourceFrame);
+        int position = (int)(currentTime * (double)fs + 0.5);
+        double currentF0 = getSynthesisF0At(fixedDefault_f0, f0,
+            sourceFrame, outputBase + position, fs);
         if(currentF0 <= 1.0) currentF0 = DEFAULT_F0;
         currentTime += 1.0 / currentF0;
     }
@@ -4641,8 +4809,8 @@ static int renderForwardWaveBlock(int startFrame, int frameCount,
         int sourceFrame = startFrame + i;
         int position = (int)(currentTime * (double)fs + 0.5);
         double gain = frameGain == NULL ? 1.0 : frameGain[i];
-        double currentF0 = getSynthesisF0(fixedDefault_f0, f0,
-            sourceFrame);
+        double currentF0 = getSynthesisF0At(fixedDefault_f0, f0,
+            sourceFrame, outputBase + position, fs);
         if(currentF0 <= 1.0) currentF0 = DEFAULT_F0;
         // Melody following changes the grain clock, but deliberately keeps
         // the residual waveform at its analyzed length. Resampling every
@@ -4688,8 +4856,8 @@ static int renderMelodyTextureChunk(
     for(int i = 0; i < advanceCount; i++)
     {
         int sourceFrame = sourceFrames[i];
-        double targetF0 = getSynthesisF0(fixedDefault_f0, f0,
-            sourceFrame);
+        double targetF0 = getSynthesisF0At(fixedDefault_f0, f0,
+            sourceFrame, outputPosition + (int)(targetStep + 0.5), fs);
         if(targetF0 <= 1.0) targetF0 = DEFAULT_F0;
         targetStep += (double)fs / targetF0;
     }
@@ -4798,8 +4966,8 @@ static int synthesisMelodyGranular(
         double targetStep = 0.0;
         for(int i = 0; i < advanceCount; i++)
         {
-            double targetF0 = getSynthesisF0(fixedDefault_f0, f0,
-                attackFrame + i);
+            double targetF0 = getSynthesisF0At(fixedDefault_f0, f0,
+                attackFrame + i, outputPosition + (int)(targetStep + 0.5), fs);
             if(targetF0 <= 1.0) targetF0 = DEFAULT_F0;
             targetStep += (double)fs / targetF0;
         }
@@ -4865,8 +5033,8 @@ static int synthesisMelodyGranular(
                 int position = loopPosition + i;
                 int frame = mapLoopFrame(cycleStartFrame, cycleLength,
                     position, pingPong);
-                double targetF0 = getSynthesisF0(fixedDefault_f0, f0,
-                    frame);
+                double targetF0 = getSynthesisF0At(fixedDefault_f0, f0,
+                    frame, outputPosition + (int)(targetStep + 0.5), fs);
                 if(targetF0 <= 1.0) targetF0 = DEFAULT_F0;
                 targetStep += (double)fs / targetF0;
             }
@@ -4931,7 +5099,8 @@ static int synthesisWaveformPingPong(
     for(int i = 0; i < baseStartFrame; i++)
     {
         int position = (int)(currentTime * (double)fs + 0.5);
-        double currentF0 = getSynthesisF0(fixedDefault_f0, f0, i);
+        double currentF0 = getSynthesisF0At(fixedDefault_f0, f0, i,
+            position, fs);
         if(currentF0 <= 1.0) currentF0 = DEFAULT_F0;
         int resampledLength = 0;
         addResidualFrameToBuffer(i, position, 1.0,
@@ -5627,7 +5796,12 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
     int hasRandomLoopOffset =
         (hasRandomStartRange && randomStartRangeMs != 0) ||
         (hasRandomEndRange && randomEndRangeMs != 0);
-    int mappedLoopReverse = reverseLoopMode == 1;
+    /*
+     * Melody control is a forward musical-time curve. Reversing the source
+     * loop while following mf would reverse the texture and restart the
+     * vibrato shape at every turn, so mf notes use a forward source loop.
+     */
+    int mappedLoopReverse = reverseLoopMode == 1 && g_melodyFollow <= 0;
     int useMappedLoop = 0;
     int w1LoopBaseStartFrame = -1;
     int w1LoopBaseEndFrame = -1;
@@ -5657,8 +5831,9 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
             ResidualSpecgramLength, fixedResidualSpecgramIndex, volume,
             loopStartFrameHint, loopEndFrameHint, volumeStability,
             loopStartOffsetMs, loopEndOffsetMs, randomStartRangeMs,
-            randomEndRangeMs, reverseLoopMode == 1, framePeriod, fs,
-            synthesisOut, xLen))
+            randomEndRangeMs,
+            reverseLoopMode == 1 && g_melodyFollow <= 0,
+            framePeriod, fs, synthesisOut, xLen))
         {
 #if W1_SEAM_REPAIR
             repairLoopSeamWaveform(synthesisOut, xLen, fs);
@@ -5674,7 +5849,7 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
      * continuous forward block first and reverse the rendered samples on
      * alternating cycles, matching the safer post-production technique.
      */
-    if(allUnvoiced &&
+    if(allUnvoiced && g_melodyFollow <= 0 &&
        reverseLoopMode == 1 &&
        loopStartFrameHint >= 0 &&
        loopEndFrameHint > loopStartFrameHint + 1)
@@ -6059,10 +6234,11 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
                 newValue;
         }
 
-        double currentF0 = getSynthesisF0(fixedDefault_f0, f0,
-            sourceFrame);
+        double currentF0 = getSynthesisF0At(fixedDefault_f0, f0,
+            sourceFrame, currentPosition, fs);
         if(currentF0 <= 1.0) currentF0 = DEFAULT_F0;
-        if(allUnvoiced && (w1ForwardLoop || reverseLoopMode == 1) &&
+        if(allUnvoiced && g_melodyFollow <= 0 &&
+           (w1ForwardLoop || reverseLoopMode == 1) &&
            currentFrame >= jitterStartFrame && jitterStartFrame >= 0)
         {
             // W-1 has no musical F0 to preserve. A small deterministic clock
@@ -6118,6 +6294,8 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
                     double *synthesisOut, int xLen)
 {
     prepareMelodyF0(f0, tLen, framePeriod, fs, xLen);
+    g_melodyOutputActive = isAllUnvoiced(f0, tLen) &&
+        g_melodyFollow > 0;
     int loudnessCompensation = getLoudnessCompensation();
     int harmonicCleaning = getHarmonicCleaningStrength();
     /*
