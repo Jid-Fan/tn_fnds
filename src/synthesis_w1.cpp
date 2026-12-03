@@ -2714,16 +2714,26 @@ static int estimateHarmonicBoundaryMs(int fs, int fallbackOutputMs)
  * nothing periodic enough is found.
  */
 static double estimateOutputPitchAutocorr(const double *x, int xLen, int fs,
-                                          int startSample)
+                                          int startSample, double centerPitch)
 {
     const int win = fs / 10;               /* ~100 ms */
     const int hop = win / 2;
     /*
-     * 70 ~ 600 Hz. The 600 Hz cap matters: the harmonic-rich screamo
-     * spectrum also self-correlates at 1.5x the true pitch (measured 735
-     * vs 490 on maiko), and with an 800 Hz ceiling that pseudo-peak wins.
+     * Search ONLY around the expected pitch (center +/- 7 semitones).
+     * A global 70-600 Hz sweep found subharmonic pseudo-peaks on high
+     * notes (C5/G5 rendered as ~490 Hz, an octave-ish off) and the
+     * verifier then overrode a correct pitch with nonsense. Notes above
+     * the sweep ceiling never stood a chance; the global window was
+     * sized for the maiko sample, not for arbitrary melodies.
      */
-    int lagLo = fs / 600, lagHi = fs / 70;
+    const double SEMI = 1.0594630943592953;
+    double searchLo = centerPitch / (SEMI * SEMI * SEMI * SEMI * SEMI * SEMI * SEMI);
+    double searchHi = centerPitch * (SEMI * SEMI * SEMI * SEMI * SEMI * SEMI * SEMI);
+    if(searchLo < 40.0) searchLo = 40.0;
+    if(searchHi > 2000.0) searchHi = 2000.0;
+    int lagLo = (int)(fs / searchHi);
+    int lagHi = (int)(fs / searchLo);
+
     /*
      * The autocorrelation reads x[pos + lag + i], so the window budget
      * must reserve room for the largest lag too - otherwise the last
@@ -2731,6 +2741,7 @@ static double estimateOutputPitchAutocorr(const double *x, int xLen, int fs,
      * 0xC0000005 depending on where the heap happens to end.
      */
     if(lagHi >= win) lagHi = win - 2;
+    if(lagLo < 2) lagLo = 2;
     if(lagHi - lagLo < 4 || startSample + win + lagHi > xLen || win <= 0)
         return 0.0;
 
@@ -2764,26 +2775,45 @@ static double estimateOutputPitchAutocorr(const double *x, int xLen, int fs,
                 sum += a[i] * b[i];
             ac[lag - lagLo] = sum;
         }
+        /*
+         * Confidence gate: the summed autocorrelation of a genuinely
+         * periodic window reaches a clear fraction of the window energy;
+         * noise-only windows stay near zero. Rejecting weak windows keeps
+         * the median from being poisoned by aperiodic stretches.
+         */
+        int terms = 0;
         double bestScore = 0.0;
         double bestLag = 0.0;
         for(int lag = lagLo; lag <= lagHi; lag++)
         {
             double score = ac[lag - lagLo];
+            int thisTerms = 1;
             for(int m = 2; m <= 5; m++)
             {
                 int ml = lag * m;
                 if(ml > lagHi) break;
                 score += ac[ml - lagLo];
+                thisTerms++;
             }
             if(score > bestScore)
             {
                 bestScore = score;
                 bestLag = (double)lag;
+                terms = thisTerms;
             }
         }
         free(ac);
-        if(bestLag > 0.5)
-            values[count++] = (double)fs / bestLag;
+#ifdef TN_HS_PITCH_DEBUG
+        fprintf(stderr, "[hs-pitch] win@%d lagLo=%d lagHi=%d bestLag=%.1f "
+            "bestF0=%.1f conf=%.3f\n", pos, lagLo, lagHi, bestLag,
+            bestLag > 0.5 ? fs / bestLag : 0.0,
+            terms > 0 ? bestScore / ((double)terms * energy) : 0.0);
+#endif
+        if(terms > 0 && bestScore > 0.2 * (double)terms * energy)
+        {
+            if(bestLag > 0.5)
+                values[count++] = (double)fs / bestLag;
+        }
     }
     if(count <= 0)
         return 0.0;
@@ -2924,6 +2954,11 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
     {
         int overrideFrames = 0;
         double overrideSum = 0.0;
+#ifdef TN_HS_PITCH_DEBUG
+        fprintf(stderr, "[hs-debug] enter: outOverride=%.1f g_ref=%.1f curve=%p frames=%d\n",
+            outputF0Override, g_sampleReferenceF0, (const void*)outputF0Curve,
+            worldFrames);
+#endif
         for(int i = 0; i < worldFrames; i++)
         {
             double pitch = 0.0;
@@ -2952,18 +2987,34 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
              */
             double overridePitch = exp(overrideSum /
                 (double)overrideFrames);
-            int probeStart = min(xLen - 1,
-                max(0, protectedSamples + transitionSamples));
-            double measuredPitch = estimateOutputPitchAutocorr(source,
-                xLen, fs, probeStart);
-            if(measuredPitch > 70.0 && overridePitch > 70.0)
+            /*
+             * The verifier only arbitrates between the .frq sidecar and
+             * the waveform. Melody-follow notes must NOT be verified this
+             * way: their per-frame curve encodes the note's pitch bends,
+             * and collapsing it to one measured constant flattens every
+             * bend (observed as whole-song detune with mf100 + hs100).
+             * The melody clock is the pitch authority there.
+             */
+            if(outputF0Curve == NULL &&
+               overridePitch > 40.0 && overridePitch < 2000.0)
             {
-                double cents = 1200.0 * log(measuredPitch /
-                    overridePitch) / log(2.0);
-                if(fabs(cents) > 50.0)
+                int probeStart = min(xLen - 1,
+                    max(0, protectedSamples + transitionSamples));
+                double measuredPitch = estimateOutputPitchAutocorr(source,
+                    xLen, fs, probeStart, overridePitch);
+#ifdef TN_HS_PITCH_DEBUG
+                fprintf(stderr, "[hs-pitch] override=%.1f measured=%.1f\n",
+                    overridePitch, measuredPitch);
+#endif
+                if(measuredPitch > 70.0)
                 {
-                    for(int i = 0; i < worldFrames; i++)
-                        worldF0[i] = measuredPitch;
+                    double cents = 1200.0 * log(measuredPitch /
+                        overridePitch) / log(2.0);
+                    if(fabs(cents) > 50.0)
+                    {
+                        for(int i = 0; i < worldFrames; i++)
+                            worldF0[i] = measuredPitch;
+                    }
                 }
             }
         }
@@ -2972,6 +3023,10 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
             int voicedFrames = 0;
             for(int i = 0; i < worldFrames; i++)
                 if(worldF0[i] > 0.0) voicedFrames++;
+#ifdef TN_HS_PITCH_DEBUG
+            fprintf(stderr, "[hs-debug] no override: voiced=%d/%d fallback?\n",
+                voicedFrames, worldFrames);
+#endif
             /*
              * Without a usable harmonic line the rebuild would invent
              * pitch; hand the note to the legacy path instead.
@@ -6072,35 +6127,49 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
         loopStartFrameHint, loopEndFrameHint, fftl, framePeriod, fs,
         synthesisOut, xLen);
     /*
-     * Output-side pitch curve for the rebuild. On the default path the
-     * grain clock uses getSynthesisF0: voiced frames carry the shifted
-     * melody (test.cpp already scaled f0 to the target note), W-1 notes
-     * keep the sample's own pitch, so the .frq reference is the ground
-     * truth there.
+     * Output-side pitch curve for the rebuild. Voiced frames carry the
+     * shifted melody (test.cpp already scaled f0 to the target note), and
+     * that curve is authoritative - the verifier must not collapse it into
+     * one measured constant. But W-1 texture notes have no f0 at all and
+     * fall back to the .frq reference, which is NOT authoritative: pass a
+     * scalar override in that case so the waveform-vs-frq verifier stays
+     * armed (maiko: frq ~413 Hz vs waveform ~490 Hz).
      */
     double *defaultOutputF0 = NULL;
+    double defaultOverrideF0 = 0.0;
     if(harmonicCleaning > 0)
     {
-        int cleanFrames = (int)((double)xLen * 1000.0 /
-            (double)fs / 5.0) + 1;
-        defaultOutputF0 = (double *)malloc(
-            sizeof(double) * (size_t)max(1, cleanFrames));
-        if(defaultOutputF0 != NULL)
+        int voicedFrames = 0;
+        for(int i = 0; i < tLen; i++)
+            if(f0[i] > 0.0) voicedFrames++;
+
+        if(voicedFrames > 0)
         {
-            for(int i = 0; i < cleanFrames; i++)
+            int cleanFrames = (int)((double)xLen * 1000.0 /
+                (double)fs / 5.0) + 1;
+            defaultOutputF0 = (double *)malloc(
+                sizeof(double) * (size_t)max(1, cleanFrames));
+            if(defaultOutputF0 != NULL)
             {
-                int fi = min(i, tLen - 1);
-                if(fi >= 0 && f0[fi] > 0.0)
-                    defaultOutputF0[i] = f0[fi];
-                else if(g_sampleReferenceF0 > 1.0)
-                    defaultOutputF0[i] = g_sampleReferenceF0;
-                else
-                    defaultOutputF0[i] = 0.0;
+                for(int i = 0; i < cleanFrames; i++)
+                {
+                    int fi = min(i, tLen - 1);
+                    if(fi >= 0 && f0[fi] > 0.0)
+                        defaultOutputF0[i] = f0[fi];
+                    else if(g_sampleReferenceF0 > 1.0)
+                        defaultOutputF0[i] = g_sampleReferenceF0;
+                    else
+                        defaultOutputF0[i] = 0.0;
+                }
             }
+        }
+        else if(g_sampleReferenceF0 > 1.0)
+        {
+            defaultOverrideF0 = g_sampleReferenceF0;
         }
     }
     applyHarmonicCleaning(synthesisOut, xLen, fs, f0, tLen,
         framePeriod, harmonicFallback, harmonicCleaning,
-        0.0, defaultOutputF0);
+        defaultOverrideF0, defaultOutputF0);
     free(defaultOutputF0);
 }
