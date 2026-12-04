@@ -2973,6 +2973,28 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
      * the raw recording keeps the note head, the generated vowel starts
      * after the detected boundary and crossfades over 20 ms.
      */
+    /*
+     * worldline mode: OpenUtau's own target curve (argv[3] plus the encoded
+     * pitch bend) is the authoritative pitch, so the rebuild owns the WHOLE
+     * note. The consonant is regenerated as noise (f0 = 0) instead of keeping
+     * the recorded waveform, and the vowel is synthesized at the absolute
+     * target pitch. That removes both the detune - the source layer's pitch
+     * came from a reference ratio against DEFAULT_F0/frq, which the Cache
+     * temp wav cannot provide - and the screamo residue that used to survive
+     * inside the protected onset.
+     */
+    int worldlineMode = g_melodyOutputActive &&
+        g_outputMelodyF0 != NULL && g_outputMelodyF0Length > 0;
+
+    /*
+     * The vowel-onset estimate stays authoritative in worldline mode too.
+     * Oto consonant lengths on this parsed voicebank are huge for EVERY
+     * entry (vowels included: あ=275ms, い=275ms, お=332ms), while a pure
+     * vowel actually starts near its offset. Taking argv[8] verbatim turned
+     * the first ~200-300ms of most vowel bodies into regenerated noise -
+     * exactly the regression the user heard. The detector falls back to the
+     * consonant only when the onset really is noisy.
+     */
     int boundaryMs = estimateHarmonicBoundaryMs(fs,
         max(0, g_harmonicOutputBoundaryMs));
     boundaryMs = max(0, min(
@@ -2982,7 +3004,7 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
     protectedSamples = max(0, min(xLen, protectedSamples));
     int transitionSamples = max(1, (int)((double)fs * 0.020 + 0.5));
     int transitionStart = max(0, protectedSamples - transitionSamples);
-    if(transitionStart >= xLen - 1)
+    if(!worldlineMode && transitionStart >= xLen - 1)
     {
         free(source);
         return 0;
@@ -2999,7 +3021,20 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
         stableRms = harmonicLocalRms(source, xLen,
             max(0, min(xLen - 1, protectedSamples)),
             max(1, (int)((double)fs * 0.012 + 0.5)));
-    double targetRms = stableRms * 0.82;
+    /*
+     * worldline mode keeps each region at the recording's own level. The
+     * legacy 0.82 headroom was tuned for a vowel level measured across the
+     * onset, and on screamo material that window is dominated by the loud
+     * consonant - it ends up over-driving the vowel to ~2.7x its real level.
+     */
+    double levelTrim = worldlineMode ? 1.0 : 0.82;
+    /*
+     * worldline mode keeps every region at the vowel level. The recording's
+     * onset is loud screamo material that no longer survives synthesis, so
+     * matching its RMS would only over-drive the rebuilt head.
+     */
+    double targetRms = stableRms * levelTrim;
+
     double *harmonicTargetRms = (double *)malloc(
         sizeof(double) * (size_t)xLen);
     if(harmonicTargetRms == NULL)
@@ -3010,7 +3045,11 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
     for(int i = 0; i < xLen; i++)
     {
         double transition = 0.0;
-        if(i >= transitionStart)
+        if(worldlineMode)
+        {
+            transition = 1.0;
+        }
+        else if(i >= transitionStart)
         {
             transition = i < protectedSamples
                 ? (double)(i - transitionStart) /
@@ -3020,7 +3059,8 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
             transition = transition * transition *
                 (3.0 - 2.0 * transition);
         }
-        harmonicTargetRms[i] = targetRms * transition;
+        double level = targetRms;
+        harmonicTargetRms[i] = level * transition;
     }
 
     double *worldPositions = NULL;
@@ -3031,6 +3071,8 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
     double *breathiness = NULL;
     double *voicing = NULL;
     double *harmonicOutput = NULL;
+    double *synthesisF0 = NULL;
+    double *synthesisF0Use = NULL;
     double *harmonicEnergyPrefix = NULL;
     double **spectrogram2d = NULL;
     double **aperiodicity2d = NULL;
@@ -3068,6 +3110,13 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
      * (W-1 / mf0) keep the sample's own pitch from the .frq reference.
      * Frames without an override keep the Harvest track.
      */
+    /*
+     * Legacy override path. worldline mode keeps Harvest's track for the
+     * ANALYSIS only - CheapTrick's window and D4C's band limits are derived
+     * from it, so a matching pitch keeps the envelope clean - and
+     * synthesizes from the target curve instead.
+     */
+    if(!worldlineMode)
     {
         int overrideFrames = 0;
         double overrideSum = 0.0;
@@ -3271,6 +3320,104 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
         }
     }
 
+    /*
+     * worldline mode: Harvest's track drives the ANALYSIS, and on screamo
+     * material it can lock onto a subharmonic. A wrong analysis f0 makes
+     * CheapTrick smear the envelope and D4C mark real harmonics as noise,
+     * which leaves the periodic response quiet and spiky - the level
+     * follower then cannot recover it. Re-scale the track onto the
+     * repetition rate measured from the rendered note itself: the per-frame
+     * shape is kept, only the overall pulse rate is corrected. Note this
+     * measurement runs on the already pitch-shifted note, whose vowel is far
+     * more periodic than the raw screamo recording.
+     */
+    if(worldlineMode)
+    {
+        double harvestMedian = 0.0;
+        int harvestVoiced = 0;
+        for(int i = 0; i < worldFrames; i++)
+            if(worldF0[i] > 1.0) harvestVoiced++;
+        if(harvestVoiced > 0)
+        {
+            double *sorted = (double *)malloc(
+                sizeof(double) * (size_t)harvestVoiced);
+            if(sorted != NULL)
+            {
+                int k = 0;
+                for(int i = 0; i < worldFrames; i++)
+                    if(worldF0[i] > 1.0) sorted[k++] = worldF0[i];
+                for(int a = 1; a < harvestVoiced; a++)
+                {
+                    double v = sorted[a];
+                    int b = a - 1;
+                    while(b >= 0 && sorted[b] > v)
+                    {
+                        sorted[b + 1] = sorted[b];
+                        b--;
+                    }
+                    sorted[b + 1] = v;
+                }
+                harvestMedian = sorted[harvestVoiced / 2];
+                free(sorted);
+            }
+        }
+        if(harvestMedian > 40.0)
+        {
+            int probeStart = min(xLen - 1,
+                max(0, protectedSamples + transitionSamples));
+            double measuredPitch = estimateOutputPitchAutocorr(source,
+                xLen, fs, probeStart, harvestMedian);
+            if(measuredPitch > 70.0)
+            {
+                double cents = 1200.0 * log(measuredPitch /
+                    harvestMedian) / log(2.0);
+                if(fabs(cents) > 50.0)
+                {
+                    double ratio = measuredPitch / harvestMedian;
+                    for(int i = 0; i < worldFrames; i++)
+                        if(worldF0[i] > 1.0) worldF0[i] *= ratio;
+                }
+            }
+        }
+    }
+
+    /*
+     * Synthesis contour. worldline mode drives the WHOLE note from
+     * OpenUtau's absolute target curve - there is no unvoiced consonant
+     * region. Oto consonant lengths are unreliable on parsed banks (vowel
+     * entries carry 275-500ms too), and the recording's own head is the
+     * screamo we are supposed to remove, so whether a frame sounds noisy
+     * or voiced is decided by D4C's aperiodicity, not by the boundary.
+     * Every other path synthesizes from the analysis track. Built out here
+     * so that no goto inside the analysis block below has to jump over an
+     * initialized declaration.
+     */
+    synthesisF0Use = worldF0;
+    if(worldlineMode)
+    {
+        synthesisF0 = (double *)malloc(
+            sizeof(double) * (size_t)worldFrames);
+        if(synthesisF0 == NULL)
+        {
+            free(harmonicTargetRms);
+            free(source);
+            return 0;
+        }
+        int curveFrames = min(worldFrames, g_outputMelodyF0Length);
+        double tailPitch = 0.0;
+        for(int i = 0; i < curveFrames; i++)
+            if(g_outputMelodyF0[i] > 1.0)
+                tailPitch = g_outputMelodyF0[i];
+        for(int i = 0; i < worldFrames; i++)
+        {
+            double pitch = tailPitch;
+            if(i < curveFrames)
+                pitch = g_outputMelodyF0[i];
+            synthesisF0[i] = pitch > 1.0 ? pitch : 0.0;
+        }
+        synthesisF0Use = synthesisF0;
+    }
+
     {
         CheapTrickOption cheapTrickOption;
         InitializeCheapTrickOption(fs, &cheapTrickOption);
@@ -3307,7 +3454,24 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
             tension2d[i] = tension + (size_t)i * binCount;
             for(int k = 0; k < binCount; k++)
                 tension2d[i][k] = 1.0;
-            if(worldF0[i] > 1.0)
+        }
+
+        /*
+         * Analysis uses the recorded pitch: CheapTrick's window length and
+         * D4C's band limits are derived from it, so a mismatching f0 would
+         * smear the envelope and mark real harmonics as noise.
+         */
+        CheapTrick(source, xLen, fs, worldPositions, worldF0, worldFrames,
+            &cheapTrickOption, spectrogram2d);
+        D4COption d4cOption;
+        InitializeD4COption(&d4cOption);
+        d4cOption.threshold = 0;
+        D4C(source, xLen, fs, worldPositions, worldF0, worldFrames,
+            fftSize, &d4cOption, aperiodicity2d);
+
+        for(int i = 0; i < worldFrames; i++)
+        {
+            if(synthesisF0Use[i] > 1.0)
             {
                 /*
                  * Voiced frame: pure harmonic voice. breathiness=0 removes
@@ -3319,21 +3483,14 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
             else
             {
                 /*
-                 * Unvoiced frame (f0 gap): keep the recorded noise, the
-                 * periodic response stays silent anyway at f0=0.
+                 * Unvoiced frame (f0 gap, or the consonant in worldline
+                 * mode): keep the recorded noise, the periodic response
+                 * stays silent anyway at f0=0.
                  */
                 breathiness[i] = 1.0;
                 voicing[i] = 1.0;
             }
         }
-
-        CheapTrick(source, xLen, fs, worldPositions, worldF0, worldFrames,
-            &cheapTrickOption, spectrogram2d);
-        D4COption d4cOption;
-        InitializeD4COption(&d4cOption);
-        d4cOption.threshold = 0;
-        D4C(source, xLen, fs, worldPositions, worldF0, worldFrames,
-            fftSize, &d4cOption, aperiodicity2d);
 
         /*
          * hs strength scales the D4C aperiodicity. Synthesis withholds
@@ -3349,14 +3506,14 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
             double apScale = 1.0 - 0.7 * (double)strength / 100.0;
             for(int i = 0; i < worldFrames; i++)
             {
-                if(worldF0[i] <= 1.0) continue;
+                if(synthesisF0Use[i] <= 1.0) continue;
                 double *frameAp = aperiodicity2d[i];
                 for(int k = 0; k < binCount; k++)
                     frameAp[k] *= apScale;
             }
         }
 
-        Synthesis(worldF0, worldFrames,
+        Synthesis(synthesisF0Use, worldFrames,
             (const double * const *)spectrogram2d,
             (const double * const *)aperiodicity2d,
             fftSize, worldFrameMs, fs, tension2d, breathiness, voicing,
@@ -3380,10 +3537,25 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
         double levelCorrection = 1.0;
         double correctionFollower = 1.0 - exp(-1.0 /
             max(1.0, (double)fs * 0.020));
-        for(int i = transitionStart; i < xLen; i++)
+        /*
+         * worldline mode must sweep from sample 0: the caller pre-fills
+         * output with the pitch-shifted recording, and everything before
+         * transitionStart would otherwise survive verbatim - the screamo
+         * onset the user kept hearing on vowel heads like い.
+         */
+        for(int i = worldlineMode ? 0 : transitionStart; i < xLen; i++)
         {
             double transition;
-            if(i < protectedSamples)
+            if(worldlineMode)
+            {
+                /*
+                 * The rebuilt harmonic voice owns the whole note, head
+                 * included - the recording's own head is screamo material
+                 * and must not leak back through the crossfade.
+                 */
+                transition = 1.0;
+            }
+            else if(i < protectedSamples)
             {
                 transition = (double)(i - transitionStart) /
                     (double)max(1, transitionSamples);
@@ -3408,7 +3580,16 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
                 desiredCorrection = 0.0;
             else if(localRms > 1.0e-8)
                 desiredCorrection = desiredRms / localRms;
-            desiredCorrection = max(0.12, min(2.00, desiredCorrection));
+            /*
+             * worldline mode analyzes with Harvest's own track, which can
+             * lock onto a subharmonic on screamo material and leave D4C
+             * marking real harmonics as noise. The periodic response then
+             * comes out quiet, so the level follower needs more headroom
+             * than the legacy path's 2x to reach the vowel target.
+             */
+            double correctionCeiling = worldlineMode ? 6.00 : 2.00;
+            desiredCorrection = max(0.12,
+                min(correctionCeiling, desiredCorrection));
             double correctionTime = desiredCorrection < levelCorrection
                 ? 0.004 : 0.012;
             double correctionAlpha = 1.0 - exp(-1.0 /
@@ -3416,10 +3597,16 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
             levelCorrection += (desiredCorrection - levelCorrection) *
                 max(correctionFollower, correctionAlpha);
 
-            double attack = (double)(i - transitionStart) /
-                (double)max(1, (int)((double)fs * 0.020 + 0.5));
-            attack = max(0.0, min(1.0, attack));
-            attack = attack * attack * (3.0 - 2.0 * attack);
+            double attack;
+            if(worldlineMode)
+                attack = 1.0;
+            else
+            {
+                attack = (double)(i - transitionStart) /
+                    (double)max(1, (int)((double)fs * 0.020 + 0.5));
+                attack = max(0.0, min(1.0, attack));
+                attack = attack * attack * (3.0 - 2.0 * attack);
+            }
             double harmonicForMix = harmonicOutput[i] *
                 levelCorrection * attack;
             double harmonicPeakLimit = max(0.18, targetRms * 3.2);
@@ -3441,6 +3628,7 @@ static int applyHarmonicCleaningWorld(double *output, int xLen, int fs,
     result = 1;
 
 cleanup:
+    free(synthesisF0);
     free(tension2d);
     free(aperiodicity2d);
     free(spectrogram2d);
