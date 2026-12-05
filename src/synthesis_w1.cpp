@@ -4639,22 +4639,12 @@ static int getIntegerFlag(char flagName)
  */
 static double getPlaybackSpeedRatio(void)
 {
-    if(__argc <= 5 || __argv == NULL || __argv[5] == NULL) return 1.0;
-    char *flags = __argv[5];
-    for(int i = 0; flags[i] != '\0'; i++)
+    int speed = 100;
+    if(getLoopOffset('s', 'p', &speed))
     {
-        if(flags[i] == 'S')
-        {
-            char *end = NULL;
-            long value = strtol(flags + i + 1, &end, 10);
-            if(end != flags + i + 1)
-            {
-                if(value < 50) value = 50;
-                if(value > 200) value = 200;
-                return (double)value / 100.0;
-            }
-            return 1.0;
-        }
+        if(speed < 50) speed = 50;
+        if(speed > 200) speed = 200;
+        return (double)speed / 100.0;
     }
     return 1.0;
 }
