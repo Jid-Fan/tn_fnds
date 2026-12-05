@@ -41,6 +41,18 @@ inline DWORD timeGetTime() { return (DWORD)time(NULL) * 1000; }
 #define TN_STABLE_LOOP 1
 #endif
 
+/*
+ * Two independent heuristics can move the loop bounds for long notes.
+ * They are kept as separate switches so the two can be bisected
+ * independently when a loop seam misbehaves on a particular voicebank.
+ */
+#ifndef TN_STABLE_LOOP_STEADY
+#define TN_STABLE_LOOP_STEADY 1
+#endif
+#ifndef TN_STABLE_LOOP_MATCH
+#define TN_STABLE_LOOP_MATCH 1
+#endif
+
 #if TN_STABLE_LOOP
 /*
  * Fallback for material without a usable pitch (screams, growls, fry):
@@ -68,6 +80,7 @@ static int findMatchedLoopRegion(const double *x, int signalLen, int fs,
     int minLen = span * 6 / 10;
     if(minLen < 120) minLen = 120;
     double best = 1.0e30;
+    double bestCorr = 0.0;
     int bestS = -1, bestE = -1;
     for(int len = minLen; len <= span - win / 4; len += 10)
     {
@@ -89,11 +102,41 @@ static int findMatchedLoopRegion(const double *x, int signalLen, int fs,
             double corr = cab / sqrt(va * vb);
             double score = (1.0 - corr)
                 + 0.5 * fabs(log(sqrt(vb / va))) - 0.3 * ((double)len / span);
-            if(score < best) { best = score; bestS = s; bestE = e; }
+            if(score < best) { best = score; bestS = s; bestE = e; bestCorr = corr; }
+        }
+    }
+    double origCorr = -2.0;
+    {
+        int a = startMs * fs2 / 1000 - win, b = endMs * fs2 / 1000 - win;
+        if(a >= 0 && b >= 0 && a + 2 * win <= n2 && b + 2 * win <= n2)
+        {
+            double ma = 0, mb = 0;
+            for(int k = 0; k < 2 * win; k++) { ma += y[a + k]; mb += y[b + k]; }
+            ma /= 2 * win; mb /= 2 * win;
+            double va = 0, vb = 0, cab = 0;
+            for(int k = 0; k < 2 * win; k++)
+            {
+                double da = y[a + k] - ma, db = y[b + k] - mb;
+                va += da * da; vb += db * db; cab += da * db;
+            }
+            if(va >= 1.0e-12 && vb >= 1.0e-12)
+                origCorr = cab / sqrt(va * vb);
         }
     }
     free(y);
     if(bestS < 0) return 0;
+
+    /*
+     * Moving the bounds is only worth it when the wrap really becomes
+     * better.  A small improvement means the search merely wandered to a
+     * different point of an equally rough region, and the moved loop can
+     * beat against the grain clock and produce bursts that were not there
+     * before.  Keep the original bounds in that case.
+     */
+    if(origCorr < -1.0) return 0;
+    if(bestCorr < 0.5 || bestCorr < origCorr + 0.15) return 0;
+    if(bestS - startMs < 40 && endMs - bestE < 40) return 0;
+
     *outStartMs = bestS;
     *outEndMs = bestE;
     return 1;
@@ -1506,19 +1549,38 @@ int main(int argc, char *argv[])
 		int steadyStart = -1, matchedStart = -1, matchedEnd = -1;
 		if(loopMs > 0 && lengthMsec > headMs + 2 * loopMs)
 		{
+			int moved = 0;
+#if TN_STABLE_LOOP_STEADY
 			if(findSteadyLoopStart(x, signalLen, fs, st, ed, &steadyStart) &&
 			   steadyStart > st)
 			{
 				st = steadyStart;
 				setStableLoopEnabled(1);
+				moved = 1;
 			}
-			else if(findMatchedLoopRegion(x, signalLen, fs, st, ed,
+#endif
+			/* Only one of the two heuristics may move the bounds: when both
+			 * run, the matched-region result silently overrides the steady
+			 * start and the loop ends up on a boundary that is neither
+			 * steady nor matched. */
+#if TN_STABLE_LOOP_MATCH
+			if(!moved && findMatchedLoopRegion(x, signalLen, fs, st, ed,
 				&matchedStart, &matchedEnd))
 			{
 				st = matchedStart;
 				ed = matchedEnd;
 				setStableLoopEnabled(1);
+				moved = 1;
 			}
+#else
+			(void)matchedStart; (void)matchedEnd;
+#endif
+#ifdef TN_STABLE_LOOP_DEBUG
+			fprintf(stderr, "[stable] lenMs=%d os=%d loopMs=%d -> st=%d ed=%d "
+				"steady=%d matched=%d..%d moved=%d\n",
+				lengthMsec, os, loopMs, st, ed, steadyStart,
+				matchedStart, matchedEnd, moved);
+#endif
 		}
 	}
 #endif

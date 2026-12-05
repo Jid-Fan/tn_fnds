@@ -154,3 +154,12 @@ expressions:
     default_value: 0
     is_flag: true
     flag: sv
+  playback_speed:
+    name: Sample playback speed (%, 100 = natural; faster = denser texture, slower = looser; does not detune)
+    abbr: Spd
+    type: Numerical
+    min: 50
+    max: 200
+    default_value: 100
+    is_flag: true
+    flag: S

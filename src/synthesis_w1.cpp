@@ -4626,6 +4626,39 @@ static int getIntegerFlag(char flagName)
     return 0;
 }
 
+/*
+ * S: sample playback speed in percent (100 = the natural rate).
+ *
+ * The grain clock is what decides how fast the note walks through the
+ * sample, not the pitch: the residual frames are still re-pitched to the
+ * requested F0, so S never detunes the note.  What it does change is the
+ * density of the texture - faster reads pack more grains per second and
+ * the roughness feels tighter, slower reads spread the same grains over
+ * more time and it feels looser.  Formants stay where the sample put
+ * them because the frames themselves are reused verbatim.
+ */
+static double getPlaybackSpeedRatio(void)
+{
+    if(__argc <= 5 || __argv == NULL || __argv[5] == NULL) return 1.0;
+    char *flags = __argv[5];
+    for(int i = 0; flags[i] != '\0'; i++)
+    {
+        if(flags[i] == 'S')
+        {
+            char *end = NULL;
+            long value = strtol(flags + i + 1, &end, 10);
+            if(end != flags + i + 1)
+            {
+                if(value < 50) value = 50;
+                if(value > 200) value = 200;
+                return (double)value / 100.0;
+            }
+            return 1.0;
+        }
+    }
+    return 1.0;
+}
+
 static int decodePitchValue(char c)
 {
     if(c >= '0' && c <= '9') return c - '0' + 52;
@@ -5917,6 +5950,8 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
 #endif
     double currentTime = 0.0;
     double sourceClockTime = 0.0;
+    double pitchClockTime = 0.0;
+    double playbackSpeed = getPlaybackSpeedRatio();
     int currentPosition = 0;
     int currentFrame = 0;
     int allUnvoiced = 1;
@@ -6422,8 +6457,22 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
                 newValue;
         }
 
+        /*
+         * S changes how fast the texture is scanned, not the note's own
+         * pitch contour.  Once the two clocks differ, read the pitch from
+         * the unscaled clock so a faster read does not also speed up the
+         * pitch movement baked into the sample.
+         */
+        int pitchFrame = currentFrame;
+        if(playbackSpeed != 1.0)
+        {
+            pitchFrame = (int)(pitchClockTime /
+                (framePeriod / 1000.0) + 0.5);
+            if(pitchFrame >= tLen) pitchFrame = tLen - 1;
+            if(pitchFrame < 0) pitchFrame = 0;
+        }
         double currentF0 = getSynthesisF0At(fixedDefault_f0, f0,
-            sourceFrame, currentPosition, fs);
+            pitchFrame, currentPosition, fs);
         if(currentF0 <= 1.0) currentF0 = DEFAULT_F0;
         if(allUnvoiced && g_melodyFollow <= 0 &&
            (w1ForwardLoop || reverseLoopMode == 1) &&
@@ -6455,9 +6504,14 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
         if(allUnvoiced && g_melodyFollow > 0)
             sourceF0 = fixedDefault_f0;
         if(sourceF0 <= 1.0) sourceF0 = DEFAULT_F0;
-        sourceClockTime += 1.0 / sourceF0;
+        sourceClockTime += playbackSpeed / sourceF0;
+        pitchClockTime += 1.0 / sourceF0;
         currentFrame = (int)(sourceClockTime /
             (framePeriod / 1000.0) + 0.5);
+        /* A faster read can run past the end of a short sample. Hold the
+         * last frame instead of cutting the note short. */
+        if(playbackSpeed > 1.0 && currentFrame >= tLen)
+            currentFrame = tLen - 1;
         currentPosition = (int)(currentTime * (double)fs);
 
         if(j + currentPosition >= xLen) break;

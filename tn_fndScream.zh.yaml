@@ -154,3 +154,12 @@ expressions:
     default_value: 0
     is_flag: true
     flag: sv
+  playback_speed:
+    name: 采样播放速度（%，100=原速；快=纹理更密，慢=更松散；不改音高）
+    abbr: Spd
+    type: Numerical
+    min: 50
+    max: 200
+    default_value: 100
+    is_flag: true
+    flag: S
