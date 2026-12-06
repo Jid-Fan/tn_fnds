@@ -1118,6 +1118,35 @@ void autoVolume(double *f0, int tLen, int fs, double *volume, int flag_A)
 }
 
 /*
+ * Reference-pitch source for the melody clock.
+ *   0 = ignore .frq; keep the historical fixed DEFAULT_F0 reference
+ *   1 = read the whole .frq curve and use it frame by frame
+ *   2 = read only the .frq median and use it as one global reference
+ * Default is 0 so a render without the flag keeps the old pitch feel.
+ */
+static int getFrqReferenceMode(int argc, char **argv)
+{
+	int mode = 0;
+	if(argc > 5 && argv != NULL && argv[5] != NULL)
+	{
+		char *flag = argv[5];
+		for(int i = 0; flag[i] != '\0' && flag[i + 1] != '\0'; i++)
+		{
+			if(flag[i] == 'f' && flag[i + 1] == 'q')
+			{
+				char *end = NULL;
+				long value = strtol(flag + i + 2, &end, 10);
+				if(end != flag + i + 2) mode = (int)value;
+				break;
+			}
+		}
+	}
+	if(mode < 0) mode = 0;
+	if(mode > 2) mode = 2;
+	return mode;
+}
+
+/*
  * Try to read a .frq sidecar for the source sample and return its median
  * frequency. This is the sample's actual pitch, used as the melody-follow
  * clock reference instead of the DEFAULT_F0 constant. Returns 0.0 when no
@@ -1425,15 +1454,19 @@ int main(int argc, char *argv[])
 	setHarmonicSource(x, signalLen, fs, offset);
 
 	/*
-	 * Use the .frq sidecar's median pitch as the melody-follow reference
-	 * when available; otherwise synthesis keeps the historical DEFAULT_F0
-	 * constant and rendering is unchanged.
+	 * The .frq sidecar is optional.  fq selects how much of it is trusted:
+	 * 0 keeps the fixed DEFAULT_F0 reference that earlier builds used,
+	 * 1 follows the whole curve per frame, 2 uses only its median.
 	 */
 #ifndef TN_IGNORE_FRQ
 	/* Define TN_IGNORE_FRQ at build time to skip all .frq reading and keep the
 	 * historical fixed DEFAULT_F0 reference (useful for A/B against frq builds). */
 	int cropStartSamples = max(0, (offsetBeforeWavread - 100) * fs / 1000);
-	loadSampleFrqCurve(argv[1], cropStartSamples, fs, FRAMEPERIOD);
+	int frqMode = getFrqReferenceMode(argc, argv);
+	if(frqMode == 1)
+		loadSampleFrqCurve(argv[1], cropStartSamples, fs, FRAMEPERIOD);
+	else if(frqMode == 2)
+		setSampleReferenceF0(loadSampleReferenceF0(argv[1]));
 #endif
 
 	printf("File information\n");

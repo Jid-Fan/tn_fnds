@@ -361,6 +361,14 @@ static int getHighQualityPitchMode()
     return 0;
 }
 
+static int getSampleEvennessStrength()
+{
+    int strength = 0;
+    if(getLoopOffset('e', 'v', &strength))
+        return max(0, min(100, strength));
+    return 0;
+}
+
 static int getLoudnessCompensation()
 {
     int strength = 0;
@@ -5916,6 +5924,95 @@ static void repairLoopSeamWaveform(double *out, int xLen, int fs)
 }
 #endif
 
+/*
+ * Sample-internal level evenness.
+ *
+ * A single sample can have loud and quiet stretches even when it loops
+ * perfectly.  sv only repairs the loop, so it cannot help those stretches
+ * (and it does not run at all when no loop is mapped).  This pass measures
+ * the residual energy of every analysed frame, follows it with a slow
+ * (about 100 ms half-window) envelope, and nudges each frame towards the
+ * sample's average level.
+ *
+ * The envelope is deliberately much slower than the frame period, so
+ * period-to-period shimmer - what makes an extreme-vocal sample sound
+ * alive - stays untouched; only the slow loud/quiet contour is flattened.
+ * The correction is limited to about +/-6 dB so a genuinely dynamic sample
+ * is not squashed into a constant, and silent frames are left alone.
+ */static void applySampleEvenness(double *volume, int tLen,
+                                int *residualSpecgramLength,
+                                int *fixedResidualSpecgramIndex,
+                                double **aperiodicity,
+                                double framePeriod, int strength)
+{
+    if(volume == NULL || tLen <= 1 || strength <= 0) return;
+
+    double *energy = (double *)malloc(sizeof(double) * (size_t)tLen);
+    double *prefix = (double *)malloc(sizeof(double) * ((size_t)tLen + 1));
+    if(energy == NULL || prefix == NULL)
+    {
+        free(energy);
+        free(prefix);
+        return;
+    }
+
+    double maxEnergy = 0.0;
+    for(int i = 0; i < tLen; i++)
+    {
+        energy[i] = getResidualFrameEnergy(i, residualSpecgramLength,
+            fixedResidualSpecgramIndex, aperiodicity, volume);
+        if(energy[i] > maxEnergy) maxEnergy = energy[i];
+    }
+
+    prefix[0] = 0.0;
+    for(int i = 0; i < tLen; i++) prefix[i + 1] = prefix[i] + energy[i];
+
+    /*
+     * Only frames carrying real signal take part in the target.  Using
+     * every frame would pull the average down towards the pauses and then
+     * try to amplify the pauses as well.
+     */
+    double floorEnergy = maxEnergy * 1.0e-3;
+    double target = 0.0;
+    int active = 0;
+    for(int i = 0; i < tLen; i++)
+    {
+        if(energy[i] > floorEnergy)
+        {
+            target += energy[i];
+            active++;
+        }
+    }
+    if(active == 0 || target <= 1.0e-20)
+    {
+        free(energy);
+        free(prefix);
+        return;
+    }
+    target /= (double)active;
+
+    int halfWindow = (int)(100.0 / max(1.0, framePeriod) + 0.5);
+    if(halfWindow < 4) halfWindow = 4;
+    if(halfWindow > tLen / 2) halfWindow = max(1, tLen / 2);
+
+    double strengthRatio = (double)strength / 100.0;
+    for(int i = 0; i < tLen; i++)
+    {
+        if(energy[i] <= floorEnergy) continue;
+        int left = max(0, i - halfWindow);
+        int right = min(tLen - 1, i + halfWindow);
+        double smooth = (prefix[right + 1] - prefix[left]) /
+            (double)(right - left + 1);
+        if(smooth <= 1.0e-20) continue;
+        double correction = sqrt(target / smooth);
+        correction = max(0.5, min(2.0, correction));
+        volume[i] *= pow(correction, strengthRatio);
+    }
+
+    free(energy);
+    free(prefix);
+}
+
 static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
                     double **aperiodicity, int *ResidualSpecgramLength,
                     int *fixedResidualSpecgramIndex, double *volume,
@@ -6514,9 +6611,17 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
         pitchClockTime += 1.0 / sourceF0;
         currentFrame = (int)(sourceClockTime /
             (framePeriod / 1000.0) + 0.5);
-        /* A faster read can run past the end of a short sample. Hold the
-         * last frame instead of cutting the note short. */
-        if(playbackSpeed > 1.0 && currentFrame >= tLen)
+        /*
+         * A faster read can run past the end of a short sample.  When a
+         * mapped loop is active the looped part of the source is endless,
+         * so let the clock keep running and let the loop mapper wrap it.
+         * Clamping here pinned every later grain to the last analysed
+         * frame, which is exactly what made the tail of a long note go
+         * dead at high speeds.  Only a non-looping sample has no material
+         * left and has to hold its final frame.
+         */
+        if(playbackSpeed > 1.0 && currentFrame >= tLen &&
+           !(useMappedLoop && cyclePeriod > 0))
             currentFrame = tLen - 1;
         /*
          * Compare in double before the cast: if currentTime ever reaches a
@@ -6528,9 +6633,12 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
         if(currentPosition < 0) break;
 
         if(j + currentPosition >= xLen) break;
+        /*
+         * The analysed source ends here.  A mapped loop keeps the same
+         * sample alive indefinitely, so only a non-looping render stops.
+         */
         if(currentFrame >= tLen &&
-           !(allUnvoiced && g_melodyFollow > 0 &&
-             useMappedLoop && cyclePeriod > 0))
+           !(useMappedLoop && cyclePeriod > 0))
             break;
     }
 
@@ -6551,6 +6659,14 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
     prepareMelodyF0(f0, tLen, framePeriod, fs, xLen);
     g_melodyOutputActive = isAllUnvoiced(f0, tLen) &&
         g_melodyFollow > 0;
+    /*
+     * ev evens out the loud and quiet stretches inside one sample before
+     * any rendering path reads volume[].  At 0 it does nothing, so every
+     * existing render stays byte-identical.
+     */
+    applySampleEvenness(volume, tLen, ResidualSpecgramLength,
+        fixedResidualSpecgramIndex, aperiodicity, framePeriod,
+        getSampleEvennessStrength());
     int loudnessCompensation = getLoudnessCompensation();
     int harmonicCleaning = getHarmonicCleaningStrength();
     /*

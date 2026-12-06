@@ -146,7 +146,7 @@ expressions:
     is_flag: true
     flag: rf
   volume_stability:
-    name: 慢速响度稳定
+    name: 慢速响度稳定（仅循环区间）
     abbr: Stab
     type: Numerical
     min: 0
@@ -154,9 +154,27 @@ expressions:
     default_value: 0
     is_flag: true
     flag: sv
+  sample_evenness:
+    name: 采样内响度均衡（慢包络拉平响/不响的段落，不动快速 shimmer）
+    abbr: Even
+    type: Numerical
+    min: 0
+    max: 100
+    default_value: 0
+    is_flag: true
+    flag: ev
+  frq_reference:
+    name: 参考音高来源（0=不读.frq用500Hz；1=读.frq真实音高；2=只取中位数）
+    abbr: FrqR
+    type: Numerical
+    min: 0
+    max: 2
+    default_value: 0
+    is_flag: true
+    flag: fq
   playback_speed:
     name: 采样播放速度（%，100=原速；快=纹理更密，慢=更松散；不改音高）
-    abbr: sp
+    abbr: Sped
     type: Numerical
     min: 50
     max: 200
