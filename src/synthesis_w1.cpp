@@ -4965,6 +4965,10 @@ static void addResidualFrameToBuffer(int sourceFrame, int position,
                                      int resampledLength)
 {
     if(position >= bufferLength) return;
+    /* A position that overflows int (e.g. INT_MIN from a NaN clock) makes
+     * -position wrap as well, and the fill loop then indexes outside the
+     * buffer.  Anything that far before the buffer cannot contribute. */
+    if(position < -bufferLength) return;
 
     int residualIndex = fixedResidualSpecgramIndex[sourceFrame];
     int residualLength = residualSpecgramLength[residualIndex];
@@ -6386,6 +6390,8 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
             }
         }
 
+        if(sourceFrame < 0 || sourceFrame >= tLen)
+            sourceFrame = max(0, min(tLen - 1, sourceFrame));
         int residualLength = ResidualSpecgramLength[residualIndex];
         int transitionLength = transitionResidualIndex >= 0 ?
             ResidualSpecgramLength[transitionResidualIndex] : 0;
@@ -6458,12 +6464,22 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
         {
             pitchFrame = (int)(pitchClockTime /
                 (framePeriod / 1000.0) + 0.5);
-            if(pitchFrame >= tLen) pitchFrame = tLen - 1;
-            if(pitchFrame < 0) pitchFrame = 0;
         }
+        /*
+         * A melody-follow note keeps the loop mapper running past tLen, so
+         * currentFrame can be far outside the analysed array.  Reading
+         * f0[currentFrame] then returns uninitialised memory - often NaN -
+         * and 1/NaN makes currentTime NaN, which overflows currentPosition
+         * to INT_MIN and lets the write loop run off the output buffer.
+         * The pitch itself comes from the output-time melody curve, so a
+         * clamped frame index is all this call needs.
+         */
+        if(pitchFrame >= tLen) pitchFrame = tLen - 1;
+        if(pitchFrame < 0) pitchFrame = 0;
         double currentF0 = getSynthesisF0At(fixedDefault_f0, f0,
             pitchFrame, currentPosition, fs);
-        if(currentF0 <= 1.0) currentF0 = DEFAULT_F0;
+        if(!(currentF0 > 1.0) || !isfinite(currentF0))
+            currentF0 = DEFAULT_F0;
         if(allUnvoiced && g_melodyFollow <= 0 &&
            (w1ForwardLoop || reverseLoopMode == 1) &&
            currentFrame >= jitterStartFrame && jitterStartFrame >= 0)
@@ -6502,7 +6518,14 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
          * last frame instead of cutting the note short. */
         if(playbackSpeed > 1.0 && currentFrame >= tLen)
             currentFrame = tLen - 1;
+        /*
+         * Compare in double before the cast: if currentTime ever reaches a
+         * value that does not fit in int, (int) yields INT_MIN and the
+         * loop would never see currentPosition >= xLen again.
+         */
+        if(currentTime * (double)fs >= (double)xLen) break;
         currentPosition = (int)(currentTime * (double)fs);
+        if(currentPosition < 0) break;
 
         if(j + currentPosition >= xLen) break;
         if(currentFrame >= tLen &&
