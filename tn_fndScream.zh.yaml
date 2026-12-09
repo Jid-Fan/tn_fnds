@@ -156,13 +156,13 @@ expressions:
     flag: sv
   sample_evenness:
     name: 采样内响度均衡（慢包络拉平响/不响的段落，不动快速 shimmer）
-    abbr: Even
+    abbr: Levl
     type: Numerical
     min: 0
     max: 100
     default_value: 0
     is_flag: true
-    flag: ev
+    flag: lv
   frq_reference:
     name: 参考音高来源（0=不读.frq用500Hz；1=读.frq真实音高；2=只取中位数）
     abbr: FrqR

@@ -156,13 +156,13 @@ expressions:
     flag: sv
   sample_evenness:
     name: Sample-internal level evenness (slow envelope evens loud/quiet stretches, keeps fast shimmer)
-    abbr: Even
+    abbr: Levl
     type: Numerical
     min: 0
     max: 100
     default_value: 0
     is_flag: true
-    flag: ev
+    flag: lv
   frq_reference:
     name: Reference pitch source (0 = ignore .frq, fixed 500 Hz; 1 = use .frq; 2 = median only)
     abbr: FrqR

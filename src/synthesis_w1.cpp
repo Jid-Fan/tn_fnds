@@ -364,7 +364,7 @@ static int getHighQualityPitchMode()
 static int getSampleEvennessStrength()
 {
     int strength = 0;
-    if(getLoopOffset('e', 'v', &strength))
+    if(getLoopOffset('l', 'v', &strength))
         return max(0, min(100, strength));
     return 0;
 }
@@ -5939,21 +5939,45 @@ static void repairLoopSeamWaveform(double *out, int xLen, int fs)
  * alive - stays untouched; only the slow loud/quiet contour is flattened.
  * The correction is limited to about +/-6 dB so a genuinely dynamic sample
  * is not squashed into a constant, and silent frames are left alone.
- */static void applySampleEvenness(double *volume, int tLen,
+ /*
+ * Sample-internal level evenness, built as an output-time gain curve.
+ *
+ * A single sample can have loud and quiet stretches even when it loops
+ * perfectly.  sv only repairs the loop, so it cannot help those stretches
+ * (and it does not run at all when no loop is mapped).  This pass measures
+ * the residual energy of every analysed frame, follows it with a slow
+ * (about 100 ms half-window) envelope, and nudges each frame towards the
+ * sample's average level.
+ *
+ * The curve is applied to the finished output, never to volume[].  volume
+ * is indexed by source frame, and a loop or a playback-speed change
+ * revisits source frames in a different order than the output timeline:
+ * scaling volume made the level jump whenever the mapper jumped (audible
+ * as a chopped, synthetic texture) and let hq1/hs re-renders normalise the
+ * correction away.  An output-time curve is independent of both.
+ *
+ * The envelope is deliberately much slower than the frame period, so
+ * period-to-period shimmer - what makes an extreme-vocal sample sound
+ * alive - stays untouched; only the slow loud/quiet contour is flattened.
+ * The correction is limited to about +/-6 dB, and silence is left alone.
+ */
+static double *buildSampleEvennessGain(int tLen,
                                 int *residualSpecgramLength,
                                 int *fixedResidualSpecgramIndex,
-                                double **aperiodicity,
+                                double **aperiodicity, double *volume,
                                 double framePeriod, int strength)
 {
-    if(volume == NULL || tLen <= 1 || strength <= 0) return;
+    if(tLen <= 1 || strength <= 0) return NULL;
 
     double *energy = (double *)malloc(sizeof(double) * (size_t)tLen);
     double *prefix = (double *)malloc(sizeof(double) * ((size_t)tLen + 1));
-    if(energy == NULL || prefix == NULL)
+    double *gain = (double *)malloc(sizeof(double) * (size_t)tLen);
+    if(energy == NULL || prefix == NULL || gain == NULL)
     {
         free(energy);
         free(prefix);
-        return;
+        free(gain);
+        return NULL;
     }
 
     double maxEnergy = 0.0;
@@ -5962,6 +5986,7 @@ static void repairLoopSeamWaveform(double *out, int xLen, int fs)
         energy[i] = getResidualFrameEnergy(i, residualSpecgramLength,
             fixedResidualSpecgramIndex, aperiodicity, volume);
         if(energy[i] > maxEnergy) maxEnergy = energy[i];
+        gain[i] = 1.0;
     }
 
     prefix[0] = 0.0;
@@ -5987,7 +6012,8 @@ static void repairLoopSeamWaveform(double *out, int xLen, int fs)
     {
         free(energy);
         free(prefix);
-        return;
+        free(gain);
+        return NULL;
     }
     target /= (double)active;
 
@@ -6006,11 +6032,40 @@ static void repairLoopSeamWaveform(double *out, int xLen, int fs)
         if(smooth <= 1.0e-20) continue;
         double correction = sqrt(target / smooth);
         correction = max(0.5, min(2.0, correction));
-        volume[i] *= pow(correction, strengthRatio);
+        gain[i] = pow(correction, strengthRatio);
     }
 
     free(energy);
     free(prefix);
+    return gain;
+}
+
+/*
+ * Multiply the finished note by the evenness curve.  The curve is one value
+ * per analysis frame, so interpolate between neighbouring frames instead of
+ * stepping: a 5 ms staircase on a sustained note is audible.
+ */
+static void applyGainCurveToOutput(double *out, int xLen,
+                                   const double *gain, int gainLength,
+                                   double framePeriod, int fs)
+{
+    if(out == NULL || gain == NULL || xLen <= 0 || gainLength <= 0) return;
+    double frameSamples = framePeriod * (double)fs / 1000.0;
+    if(frameSamples <= 1.0) return;
+
+    for(int i = 0; i < xLen; i++)
+    {
+        double position = (double)i / frameSamples;
+        int frame = (int)position;
+        if(frame >= gainLength - 1)
+        {
+            out[i] *= gain[gainLength - 1];
+            continue;
+        }
+        double fraction = position - (double)frame;
+        out[i] *= gain[frame] * (1.0 - fraction) +
+            gain[frame + 1] * fraction;
+    }
 }
 
 static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
@@ -6665,13 +6720,15 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
     g_melodyOutputActive = isAllUnvoiced(f0, tLen) &&
         g_melodyFollow > 0;
     /*
-     * ev evens out the loud and quiet stretches inside one sample before
-     * any rendering path reads volume[].  At 0 it does nothing, so every
+     * ev evens out the loud and quiet stretches inside one sample.  The
+     * curve is applied to the finished output below, so hq1/hs rebuilds
+     * cannot normalise it away and a loop's frame jumps cannot make the
+     * level jump with them.  At 0 the pointer stays NULL and every
      * existing render stays byte-identical.
      */
-    applySampleEvenness(volume, tLen, ResidualSpecgramLength,
-        fixedResidualSpecgramIndex, aperiodicity, framePeriod,
-        getSampleEvennessStrength());
+    double *evennessGain = buildSampleEvennessGain(tLen,
+        ResidualSpecgramLength, fixedResidualSpecgramIndex, aperiodicity,
+        volume, framePeriod, getSampleEvennessStrength());
     int loudnessCompensation = getLoudnessCompensation();
     int harmonicCleaning = getHarmonicCleaningStrength();
     /*
@@ -6735,6 +6792,9 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
                     hqOutputF0, NULL);
                 for(int i = 0; i < xLen; i++)
                     synthesisOut[i] = shifted[i];
+                applyGainCurveToOutput(synthesisOut, xLen, evennessGain,
+                    tLen, framePeriod, fs);
+                free(evennessGain);
                 free(base);
                 free(shifted);
                 return;
@@ -6813,6 +6873,9 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
             applyHarmonicCleaning(synthesisOut, xLen, fs, f0, tLen,
                 framePeriod, harmonicFallback, harmonicCleaning,
                 0.0, melodyOutputF0);
+            applyGainCurveToOutput(synthesisOut, xLen, evennessGain,
+                tLen, framePeriod, fs);
+            free(evennessGain);
             free(melodyOutputF0);
             free(reference);
             return;
@@ -6870,5 +6933,8 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
     applyHarmonicCleaning(synthesisOut, xLen, fs, f0, tLen,
         framePeriod, harmonicFallback, harmonicCleaning,
         defaultOverrideF0, defaultOutputF0);
+    applyGainCurveToOutput(synthesisOut, xLen, evennessGain,
+        tLen, framePeriod, fs);
+    free(evennessGain);
     free(defaultOutputF0);
 }
