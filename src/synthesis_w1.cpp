@@ -6352,11 +6352,16 @@ static void synthesisPt101Impl(double fixedDefault_f0, double *f0, int tLen,
 
     for(i = 0;; i++)
     {
-        int melodyLoopContinuation =
-            allUnvoiced && g_melodyFollow > 0 &&
-            useMappedLoop && cyclePeriod > 0;
+        /*
+         * Once a mapped loop exists the analysed source is endless: the
+         * loop mapper below selects valid frames for any index beyond
+         * tLen.  Stopping at tLen here is what cut notes short whenever
+         * the clock ran faster than the sample, including hq1's base
+         * render and every sp > 100 note.
+         */
+        int loopContinuation = useMappedLoop && cyclePeriod > 0;
         if(currentFrame < 0 || currentPosition >= xLen ||
-           (currentFrame >= tLen && !melodyLoopContinuation))
+           (currentFrame >= tLen && !loopContinuation))
             break;
 
         /*
