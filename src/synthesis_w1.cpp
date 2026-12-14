@@ -5965,7 +5965,8 @@ static double *buildSampleEvennessGain(int tLen,
                                 int *residualSpecgramLength,
                                 int *fixedResidualSpecgramIndex,
                                 double **aperiodicity, double *volume,
-                                double framePeriod, int strength)
+                                double framePeriod, int strength,
+                                int windowMs)
 {
     if(tLen <= 1 || strength <= 0) return NULL;
 
@@ -6017,8 +6018,9 @@ static double *buildSampleEvennessGain(int tLen,
     }
     target /= (double)active;
 
-    int halfWindow = (int)(100.0 / max(1.0, framePeriod) + 0.5);
-    if(halfWindow < 4) halfWindow = 4;
+    int halfWindow = (int)((double)max(5, windowMs) /
+        max(1.0, framePeriod) + 0.5);
+    if(halfWindow < 1) halfWindow = 1;
     if(halfWindow > tLen / 2) halfWindow = max(1, tLen / 2);
 
     double strengthRatio = (double)strength / 100.0;
@@ -6726,11 +6728,21 @@ void synthesisPt101(double fixedDefault_f0, double *f0, int tLen,
      * level jump with them.  At 0 the pointer stays NULL and every
      * existing render stays byte-identical.
      */
-    double *evennessGain = buildSampleEvennessGain(tLen,
-        ResidualSpecgramLength, fixedResidualSpecgramIndex, aperiodicity,
-        volume, framePeriod, getSampleEvennessStrength());
     int loudnessCompensation = getLoudnessCompensation();
     int harmonicCleaning = getHarmonicCleaningStrength();
+    /*
+     * Harmonic cleaning rebuilds the vowel frame by frame, and that
+     * rebuild puts a dense, fast shimmer on top of the recording.  A
+     * 100 ms evenness window is far too slow to touch it, so shorten the
+     * window as hs rises: 100 ms without cleaning down to 20 ms at
+     * hs=100.  The plain path keeps the slow window that protects the
+     * original extreme-vocal shimmer.
+     */
+    int evennessWindowMs = 100 - 80 * max(0, min(100, harmonicCleaning)) / 100;
+    double *evennessGain = buildSampleEvennessGain(tLen,
+        ResidualSpecgramLength, fixedResidualSpecgramIndex, aperiodicity,
+        volume, framePeriod, getSampleEvennessStrength(),
+        evennessWindowMs);
     /*
      * Allocate the output pitch track before any rendering so every
      * synthesis path can report the pitch it writes with. Only needed when
